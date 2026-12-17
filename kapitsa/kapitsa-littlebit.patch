@@ -1,3 +1,136 @@
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index 5b6fca5..f1b9bae 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -428,7 +428,8 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
+     auto m = std::make_unique<Qwen4Exp>(opts_.model_dir, opts_.prefill_chunk,
+                                         flash_next_model_budget(mp, opts_.slots, opts_.context, budget_), nullptr,
+                                         opts_.context, opts_.slots);
+-    q35_ = m.get();
++    q35_ = q4_ = m.get();
++    unrestricted_ = m->unrestricted();
+     model_ = std::move(m);
+   } else if (Dory::is_model(opts_.model_dir)) {
+     LoopKv kv = LoopKv::last_loop;
+@@ -1575,6 +1576,33 @@ void Engine::drop_slot(Slot& slot) {
+   slot.disk_version = ++slot.version;  // (nothing left to save)
+ }
+ 
++bool Engine::set_unrestricted(bool on) {
++  if (!can_unrestrict()) return false;
++  std::lock_guard<std::mutex> one(mode_mu_);
++  if (unrestricted_.load() == on) return true;
++  const double t0 = now_ms();
++  struct Waiting {
++    Engine& en;
++    ~Waiting() {
++      en.mode_waiting_ = false;
++      en.turn_.notify();
++    }
++  } waiting{*this};
++  mode_waiting_ = true;
++  std::lock_guard<TurnLock> lk(turn_);
++  while (active_ > 0) turn_.wait_event(turn_.events());
++  check_healthy();
++  for (Slot& s : slots_) {
++    if (s.tokens.empty()) continue;
++    if (disk_) disk_leaving(s, 0);  // (tagged with the mode still set)
++    drop_slot(s);
++  }
++  q4_->set_unrestricted(on);
++  unrestricted_ = on;
++  logi("%s mode (%.0f ms)", on ? "unrestricted" : "restricted", now_ms() - t0);
++  return true;
++}
++
+ bool Engine::reserve_kv(Slot& slot, int need, bool started) {
+   struct Note {  // (every return: the capacity it left, for view())
+     Engine& en;
+@@ -3146,7 +3174,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const
+       res.finish_reason = "cancelled";
+       return res;
+     }
+-    if (slot_queue_.empty() || slot_queue_.front() == arrival)
++    const uint64_t seen = turn_.events();  // (before the flag is read: its end is an event)
++    const bool switching = mode_waiting_.load();  // set_unrestricted waits for the running requests: no new one starts
++    if (!switching && (slot_queue_.empty() || slot_queue_.front() == arrival))
+       picked = pick_slot(keys, arrival, mmp, loops, r.cache_key, &by_key);
+     if (picked) break;
+     if (!queued) {
+@@ -3155,10 +3185,11 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const
+       pipeline_test_queued();
+ #endif
+       queued = true;
+-      logi("chat: all %d slots are busy: a request waits for one (%zu waiting; --slots sets how many requests run "
++      if (switching) logi("chat: a request waits for the restricted / unrestricted switch");
++      else logi("chat: all %d slots are busy: a request waits for one (%zu waiting; --slots sets how many requests run "
+            "at once)", int(slots_.size()), slot_queue_.size());
+     }
+-    turn_.wait_event(turn_.events(), cancelled);  // a request ending frees its slot
++    turn_.wait_event(seen, cancelled);  // a request ending frees its slot
+     check_healthy();
+   }
+   if (queued) {
+@@ -3205,7 +3236,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const
+   pcache::Hit disk_hit;
+   if (disk_) {
+     const int ram = reuse_start(slot, common, n);
+-    disk_hit = disk_lookup(keys, n, ram, dory_ ? uint32_t(loops) : 0, mmp);
++    disk_hit = disk_lookup(keys, n, ram, disk_tag(loops), mmp);
+     const bool replaced = by_key && !disk_hit;
+     if (replaced) disk_replaced(slot);
+     disk_leaving(slot, disk_hit ? 0 : ram, false, replaced);
+@@ -5390,7 +5421,7 @@ void Engine::prefill_history(const ChatRequest& r, const ChatResult& res, const
+     slot.busy = true;
+     ++active_;
+     Hold hold{*this, slot};
+-    const pcache::Hit hit = disk_lookup(k2, n, 0, 0, nullptr);
++    const pcache::Hit hit = disk_lookup(k2, n, 0, disk_tag(0), nullptr);
+     if (!hit || hit.pos < 64 || hit.pos >= n || slot.gen != want_gen)
+       return logd("history: no restore point to start from (n %d, common %zu, slot %zu tokens; points:%s; SSD: %s)", n,
+                   common, slot.tokens.size(), have.c_str(), hit ? "too early or the slot changed" : "none");
+diff --git a/src/engine/engine.h b/src/engine/engine.h
+index f371357..4b6864d 100644
+--- a/src/engine/engine.h
++++ b/src/engine/engine.h
+@@ -461,6 +461,12 @@ class Engine {
+   bool disk_cache_supported() const;
+   // Why the Macs that hold the rest of a split model no longer answer ("" while they do, and for a model on one Mac)
+   std::string lost() const;
++  // The Restricted / Unrestricted switch (Qwen4Exp::set_unrestricted). Switching lets the running requests finish while
++  // new ones wait, hands the cached conversations to the SSD cache under the mode they were computed in, and drops them
++  // from memory. False when the model has no such switch.
++  bool can_unrestrict() const { return q4_ && q4_->can_unrestrict(); }
++  bool unrestricted() const { return unrestricted_.load(); }
++  bool set_unrestricted(bool on);
+   // The sampling settings a request gets when it names none: the model's (Nemotron-H: generation_config.json),
+   // else Qwen's recommended 0.6 / 0.95 / 20.
+   ChatRequest request_defaults() const { return defaults_; }
+@@ -719,6 +725,11 @@ class Engine {
+   std::unique_ptr<Model> model_;
+   Qwen35* q35_ = nullptr;    // model_ when it is a Qwen3.5-family model (MTP, DFlash2, Neural Engine split; Qwen4Exp too)
+   NemotronH* nh_ = nullptr;  // model_ when it is a Nemotron-H model
++  Qwen4Exp* q4_ = nullptr;   // model_ when it is a Flash-Next model (q35_ too)
++  std::atomic<bool> unrestricted_{false}, mode_waiting_{false};  // set_unrestricted: the mode; a switch is waiting
++  std::mutex mode_mu_;
++  // what the states computed now hold beside their tokens: the loop count, or the unrestricted mode
++  uint32_t disk_tag(int loops) const { return dory_ ? uint32_t(loops) : unrestricted_.load() ? 1u : 0u; }
+   Dory* dory_ = nullptr;     // model_ when it is a Dory model
+   Flint* flint_ = nullptr;   // model_ when it is a Flint model
+   Hy4Flash* hy4_ = nullptr;  // model_ when it is Hy4-flash
+diff --git a/src/engine/engine_disk.cpp b/src/engine/engine_disk.cpp
+index c81c3ba..9556975 100644
+--- a/src/engine/engine_disk.cpp
++++ b/src/engine/engine_disk.cpp
+@@ -562,7 +562,7 @@ std::unique_ptr<Engine::DiskPlan> Engine::disk_plan(const Slot& slot) const {
+     p->src.push_back(c.src);
+   }
+   if (d.mtp && q35_) e.vocab = q35_->draft_vocab_ids(*slot.seq, &e.vocab_scanned);
+-  e.tag = dory_ ? uint32_t(slot.loops) : 0;  // (a looped model's KV holds the loop count that computed it)
++  e.tag = disk_tag(slot.loops);  // (a looped model's KV holds the loop count that computed it; Flash-Next's, the mode)
+   e.attach = dc::images_of(slot.img_spans, slot.img_digests, N);
+   e.conv = pcache::conversation_key(slot.key);  // (its last request's: chat() sets the next one's after disk_leaving)
+   return p;
 diff --git a/src/kernels/lbnlmoe.metal b/src/kernels/lbnlmoe.metal
 new file mode 100644
 index 0000000..7a2a757
@@ -418,7 +551,7 @@ index 0000000..7a2a757
 +template [[host_name("lbnl_mm32")]] [[kernel]] decltype(lbnl_mm<32>) lbnl_mm<32>;
 +template [[host_name("lbnl_mm64")]] [[kernel]] decltype(lbnl_mm<64>) lbnl_mm<64>;
 diff --git a/src/kernels/zqwen4v.metal b/src/kernels/zqwen4v.metal
-index 9d7a314..19e8294 100644
+index 9d7a314..b6b7dc0 100644
 --- a/src/kernels/zqwen4v.metal
 +++ b/src/kernels/zqwen4v.metal
 @@ -17,7 +17,7 @@ struct QmvtParams {
@@ -460,7 +593,7 @@ index 9d7a314..19e8294 100644
  NI_INLINE void qmvt_store(const device uint32_t* w, const device bfloat* s, const device bfloat* b,
                            const device float* x, device float* y, uint x_ld, uint y_ld, uint R, uint N, uint K,
                            bool add, uint row0, uint lane) {
-@@ -700,7 +703,8 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
+@@ -700,7 +703,33 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
      if (p.bits[seg] == 8) qmvt_store<8, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
      else qmvt_store<4, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
    }
@@ -472,6 +605,31 @@ index 9d7a314..19e8294 100644
 +NI_QMVP_MULTI(qmvpx_n2_r8, 1, 2, 8)
 +NI_QMVP_MULTI(qmvpx_n2_r4, 1, 2, 4)
 +NI_QMVP_MULTI(qmvpm_n2_r4, 2, 2, 4)
++
++// ---- run-time directional ablation (Qwen4Exp::set_unrestricted) ----
++// Every row of D floats loses its components along K (<= 8) orthonormal directions r [8, D] (unused ones zero):
++// x -= (x . r_k) r_k. grid: one threadgroup of up to 1024 threads per row; D % 4 == 0.
++struct HcAblateParams {
++  uint D;
++};
++[[kernel]] void hc_ablate(device float4* X [[buffer(0)]], const device float4* r [[buffer(1)]],
++                          constant HcAblateParams& p [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
++                          uint tid [[thread_index_in_threadgroup]], uint ntg [[threads_per_threadgroup]]) {
++  threadgroup float4 scratch[32];
++  const uint n = p.D / 4;
++  device float4* x = X + row * n;
++  float4 a = 0.0f, b = 0.0f;
++  for (uint c = tid; c < n; c += ntg) {
++    const float4 v = x[c];
++    a += float4(dot(v, r[c]), dot(v, r[n + c]), dot(v, r[2 * n + c]), dot(v, r[3 * n + c]));
++    b += float4(dot(v, r[4 * n + c]), dot(v, r[5 * n + c]), dot(v, r[6 * n + c]), dot(v, r[7 * n + c]));
++  }
++  a = tg_sum4(a, scratch, tid, ntg);
++  b = tg_sum4(b, scratch, tid, ntg);
++  for (uint c = tid; c < n; c += ntg)
++    x[c] -= a.x * r[c] + a.y * r[n + c] + a.z * r[2 * n + c] + a.w * r[3 * n + c] + b.x * r[4 * n + c] +
++            b.y * r[5 * n + c] + b.z * r[6 * n + c] + b.w * r[7 * n + c];
++}
 diff --git a/src/loader/weight_files.h b/src/loader/weight_files.h
 index dc939f6..8a6e8ab 100644
 --- a/src/loader/weight_files.h
@@ -1154,10 +1312,18 @@ index 8f43696..1e4d819 100644
  // What in a Qwen 4-family config the qwen4_exp path does not run, one line each; empty: it runs. A model_type not
  // mapped to QwenLayout::qwen4exp in qwen4_config.cpp (e.g. outside qwen4_exp / qwen4_moe) is such a line, so a new
 diff --git a/src/model/qwen4_exp.cpp b/src/model/qwen4_exp.cpp
-index bc3b4cf..cb47b23 100644
+index bc3b4cf..bca7c63 100644
 --- a/src/model/qwen4_exp.cpp
 +++ b/src/model/qwen4_exp.cpp
-@@ -90,7 +90,9 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
+@@ -23,6 +23,7 @@
+ #include <cstring>
+ #include <fstream>
+ #include <map>
++#include <mutex>
+ #include <unordered_map>
+ 
+ namespace ni {
+@@ -90,7 +91,9 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
  bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
  
  // a trunk layer's routed experts (the MTP head's, mtp.layers.*, stay with the head)
@@ -1168,7 +1334,7 @@ index bc3b4cf..cb47b23 100644
  
  // The trunk layer a tensor belongs to ("[language_model.]model.layers.<i>.*"), -1 for the rest (embedding, head,
  // final mix, the MTP head's mtp.layers.*)
-@@ -407,9 +409,16 @@ void Qwen4Exp::load(const std::string& dir) {
+@@ -407,9 +410,16 @@ void Qwen4Exp::load(const std::string& dir) {
      L.router = qlin(m + "gate");
      L.shared_gate = qlin(m + "shared_expert_gate");
      L.router.gate = L.shared_gate.gate = true;
@@ -1188,7 +1354,7 @@ index bc3b4cf..cb47b23 100644
      L.sg = qlin(m + "shared_expert.gate_proj");
      L.su = qlin(m + "shared_expert.up_proj");
      L.sd = qlin(m + "shared_expert.down_proj");
-@@ -452,6 +461,8 @@ void Qwen4Exp::load(const std::string& dir) {
+@@ -452,6 +462,8 @@ void Qwen4Exp::load(const std::string& dir) {
      const std::string file = dir + "/" + kPleShards, gfile = dir + "/" + kPleGguf, merged = dir + "/" + kPleMerged;
      if (std::ifstream(gfile)) {
        table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
@@ -1197,7 +1363,7 @@ index bc3b4cf..cb47b23 100644
      } else if (!std::ifstream(file) && std::ifstream(merged)) {
        // the EXL3 packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
        // biases; mlx-serve's quantization of the released table) or bf16 (weight alone)
-@@ -476,6 +487,7 @@ void Qwen4Exp::load(const std::string& dir) {
+@@ -476,11 +488,13 @@ void Qwen4Exp::load(const std::string& dir) {
    }
    test_transforms();  // NI_REQUANT / NI_DEQUANT (e.g. NI_REQUANT=6:gdn,shared,head: the all-dense-6-bit recipe's speed)
    if (!no_mtp) load_mtp4(dir);
@@ -1205,7 +1371,21 @@ index bc3b4cf..cb47b23 100644
    Gpu::get().make_resident(ws_.buffers());
    Gpu::get().make_resident(owned_bufs_);
    alloc_state();
-@@ -586,6 +598,22 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
+   alloc4();
+   if (stream_) init_store(dir);
++  load_ablation(dir);
+   prewarm_pipelines();
+   {
+     std::vector<std::string> v = {"hc_pre", "hc_pre_h", "hc_act", "hc_act_h", "hc_mix", "hc_mix_h", "hc_expand", "hc_inject",
+@@ -488,6 +502,7 @@ void Qwen4Exp::load(const std::string& dir) {
+                                   "gdn_step_sg", "gdn_gnorm_sg", "gdn_step_verify_sg", "moe_topk", "moe_topk_rows",
+                                   "moe_down2_w", "moe_down_rows_g64_w"};
+     if (hc_precomb(q20_pack_)) v.push_back("hc_pre_comb_h");
++    if (can_unrestrict()) v.push_back("hc_ablate");
+     for (const std::string& n : v) Gpu::get().pipeline(n, false);
+   }
+   ple_ev_ = Gpu::get().new_shared_event();
+@@ -586,6 +601,22 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
    logi("MTP head loaded in %.0f ms (drafts over %s)", now_ms() - t0, full_draft_ ? "the full vocabulary" : "ids < 32768 + specials");
  }
  
@@ -1228,7 +1408,87 @@ index bc3b4cf..cb47b23 100644
  // Buffers beside Qwen35's (alloc_state): the 4-stream residual replaces x_, the mix's scratch, the indexer's rows,
  // the n-gram rows. qwen4_act_bytes (plan) adds up the same.
  static size_t qwen4_act_bytes(const Qwen35Config& c, const Qwen4ExpConfig& c4, int T, int maxv, bool mtp,
-@@ -1652,9 +1680,9 @@ void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4
+@@ -1189,6 +1220,79 @@ void Qwen4Exp::enc_expand(Encoder& e, int R) {
+   e.dispatch((p.D + 255) / 256, uint32_t(R), 1, 256);
+ }
+ 
++// The folder whose model was last switched on in this process ("" none): a reload (--idle-unload) keeps the mode
++static std::mutex g_unrestricted_mu;
++static std::string g_unrestricted_dir;
++
++void Qwen4Exp::load_ablation(const std::string& dir) {
++  const std::string path = dir + "/ablation.json";
++  std::ifstream in(path);
++  if (!in) return;
++  auto refuse = [&](const std::string& why) { logi("%s: %s; the unrestricted switch is off", path.c_str(), why.c_str()); };
++  if (remote_ || lo_ != 0 || hi_ != cfg_.layers) return refuse("not available for a model split across Macs");
++  const json j = json::parse(in, nullptr, false);
++  if (!j.is_object() || !j.contains("directions") || !j["directions"].is_array() || !j.contains("layers"))
++    return refuse("expected {directions: [k][hidden], layers: [first, last]}");
++  const json &R = j["directions"], &at = j["layers"];
++  const size_t D = size_t(cfg_.hidden), k = R.size();
++  if (k < 1 || k > 8 || D % 4) return refuse("1 to 8 directions");
++  if (!at.is_array() || at.size() != 2 || !at[0].is_number_integer() || !at[1].is_number_integer())
++    return refuse("layers: [first, last]");
++  const int lo = at[0].get<int>(), hi = at[1].get<int>();
++  // the streams stay clean from layer lo on only if nothing but the listed layers' blocks writes to them
++  if (lo < 0 || hi < lo || hi >= cfg_.layers || (c4_.ple_layer >= lo && c4_.ple_layer <= hi))
++    return refuse("these layers cannot be switched");
++  std::vector<float> r(8 * D, 0.0f);
++  for (size_t a = 0; a < k; ++a) {
++    if (!R[a].is_array() || R[a].size() != D) return refuse("a direction is not " + std::to_string(D) + " values");
++    for (size_t c = 0; c < D; ++c) {
++      if (!R[a][c].is_number()) return refuse("a direction holds something else than numbers");
++      r[a * D + c] = R[a][c].get<float>();
++    }
++  }
++  for (size_t a = 0; a < k; ++a)
++    for (size_t b = 0; b <= a; ++b) {
++      double dot = 0;
++      for (size_t c = 0; c < D; ++c) dot += double(r[a * D + c]) * double(r[b * D + c]);
++      if (!(std::fabs(dot - (a == b ? 1.0 : 0.0)) < 1e-4)) return refuse("the directions are not orthonormal");
++    }
++  abl_r_ = Gpu::get().alloc(r.size() * 4, "ablation");
++  memcpy(abl_r_.ptr(), r.data(), r.size() * 4);
++  abl_k_ = int(k), abl_lo_ = lo, abl_hi_ = hi, abl_dir_ = dir;
++  {
++    std::lock_guard<std::mutex> lk(g_unrestricted_mu);
++    abl_on_ = g_unrestricted_dir == dir;
++  }
++  logi("unrestricted switch: %d directions, layers %d-%d, %s", abl_k_, lo, hi, abl_on_ ? "on" : "off");
++}
++
++void Qwen4Exp::set_unrestricted(bool on) {
++  if (!can_unrestrict()) return;
++  abl_on_ = on;
++  std::lock_guard<std::mutex> lk(g_unrestricted_mu);
++  if (on) g_unrestricted_dir = abl_dir_;
++  else if (g_unrestricted_dir == abl_dir_) g_unrestricted_dir.clear();
++}
++
++void Qwen4Exp::enc_ablate(Encoder& e, const Buffer& b, int rows) {
++  if (!abl_on_) return;
++  const uint32_t D = uint32_t(cfg_.hidden);
++  e.use(pipe("hc_ablate"));
++  e.buf(0, b); e.buf(1, abl_r_);
++  e.val(2, D);
++  e.dispatch(uint32_t(rows), 1, 1, 320);
++}
++
++void Qwen4Exp::enc_ablate_mixer(Encoder& e, int i, int R) {
++  if (!abl_on_ || i < abl_lo_ || i > abl_hi_) return;
++  if (i == abl_lo_) enc_ablate(e, x_, R * c4_.hc);
++  enc_ablate(e, yb_, R);
++}
++
++void Qwen4Exp::enc_ablate_moe(Encoder& e, int i, int R) {
++  if (abl_on_ && i >= abl_lo_ && i <= abl_hi_) enc_ablate(e, yb_, R);
++}
++
+ void Qwen4Exp::enc_inject(Encoder& e, int R, const Buffer& X, const Buffer& inj) {
+   const HcParams p{uint32_t(R), uint32_t(cfg_.hidden), uint32_t(c4_.hc), 1, 0, cfg_.eps};
+   e.use(pipe("hc_inject"));
+@@ -1652,9 +1756,9 @@ void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4
  // experts: q20::enc_decode); EXL3 experts and other formats take the per-row MoE (the verify path at one row; u must
  // then be in xrn_).
  void Qwen4Exp::enc_moe4(Encoder& e, const Layer& L, const Buffer& u) {
@@ -1240,7 +1500,7 @@ index bc3b4cf..cb47b23 100644
      return;
    }
    const bool q20 = L.eg.q20;  // check_formats: all three Q2_0 and a 4-bit shared expert
-@@ -1802,6 +1830,7 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
+@@ -1802,6 +1906,7 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
  
  void Qwen4Exp::enc_step_layers(Encoder& e, Seq& s, int pos, const PleWait& pw) {
    const int D = cfg_.hidden;
@@ -1248,7 +1508,63 @@ index bc3b4cf..cb47b23 100644
    for (int i = lo_; i < hi_; ++i) {
      const Layer& L = layers_[size_t(i)];
      const Qwen4Layer& F = l4_[size_t(i)];
-@@ -2048,7 +2077,7 @@ std::string Qwen4Exp::formats_summary() const {
+@@ -1814,8 +1919,10 @@ void Qwen4Exp::enc_step_layers(Encoder& e, Seq& s, int pos, const PleWait& pw) {
+     enc_capture_mix(e, i - 1, pos, 1, xrn_, uint32_t(D), false);
+     if (L.linear) enc_gdn4(e, s, i, L, xrn_);
+     else enc_attn4(e, s, i, L, F, pos, xrn_);
++    enc_ablate_mixer(e, i, 1);
+     enc_gr_rows(e, F.gm, 1, x_, 0, true, injA_, injM_, xrn_, uint32_t(D));
+     enc_moe4(e, L, xrn_);
++    enc_ablate_moe(e, i, 1);
+     enc_capture4(e, i, pos, 1);
+   }
+ }
+@@ -1825,6 +1932,7 @@ void Qwen4Exp::encode_step(Encoder& e, Seq& s, int pos, const SamplingParams& sp
+   const int D = cfg_.hidden;
+   const PleWait pw = c4_.ple_layer >= 0 ? ple_rows_for(s, pos) : PleWait{};
+   enc_embed(e, s.tok, pos, 1, yb_);
++  enc_ablate(e, yb_, 1);
+   enc_expand(e, 1);
+   enc_step_layers(e, s, pos, pw);
+   enc_hop(e, Remote::Kind::step, s, pos, 1);
+@@ -1855,6 +1963,7 @@ void Qwen4Exp::enc_prefill_layer(Encoder& e, Seq& s, int i, int pos0, int T, con
+   } else {
+     enc_attn4_prefill(e, s, i, L, F, pos0, T);
+   }
++  enc_ablate_mixer(e, i, T);
+   enc_gr_prefill(e, F.gm, T, x_, true, injA_, injM_);
+   // NI_HC_PRECOMB: fold this MoE's combine sum into layer i + 1's gated residual only when nothing
+   // reads yb_ in between — no armed capture of this layer, and no PLE boundary, debug cut or final
+@@ -1862,10 +1971,11 @@ void Qwen4Exp::enc_prefill_layer(Encoder& e, Seq& s, int i, int pos0, int T, con
+   // sum fits: one float4 per thread of the row's 1024, so D % 4 == 0 and D / 4 <= 992 (D <= 3968).
+   // A layer-major group never arms it: the next layer's residual there is another visit's turn, whose
+   // chunk state has moved on (in_group_).
+-  precomb_arm_ = !in_group_ && hc_precomb(q20_pack_) && i + 1 < hi_ && i + 1 != dbg_layers_ && i + 1 != c4_.ple_layer &&
++  precomb_arm_ = !in_group_ && !abl_on_ && hc_precomb(q20_pack_) && i + 1 < hi_ && i + 1 != dbg_layers_ && i + 1 != c4_.ple_layer &&
+                  cfg_.hidden % 4 == 0 && cfg_.hidden <= 3968 && capture_noop(i, pos0, T);
+   enc_moe_prefill(e, L, T, yb_, /*xh_ready=*/true);
+   precomb_arm_ = false;
++  enc_ablate_moe(e, i, T);
+   enc_capture4(e, i, pos0, T);
+   // a command buffer per layer of a long chunk (~1/48 of it), so the desktop's own GPU work is not held up
+   if (T >= 256 && i + 1 < cfg_.layers) e.split();
+@@ -1895,6 +2005,7 @@ void Qwen4Exp::encode_prefill(Encoder& e, Seq& s, int pos0, int T, const Samplin
+   }
+   enc_embed(e, s.tok, pos0, T, yb_);
+   if (s.embeds) vision::enc_embed_runs(e, *s.embeds, pos0, T, yb_, D);  // image rows
++  enc_ablate(e, yb_, T);
+   enc_expand(e, T);
+   // the seam-wrap gate: every chunk but the prompt's last reads the store's layer 0 ahead at its last layer - the
+   // engine sets `sample` on exactly the prompt's last chunk, and decode follows that one (q20_fetch's seam wrap)
+@@ -1953,6 +2064,7 @@ void Qwen4Exp::encode_prefill_group(Encoder& e, Seq& s, int pos0, const int* Ts,
+     }
+     group_swap(c);
+     enc_embed(e, s.tok, pos, Ts[c], yb_);
++    enc_ablate(e, yb_, Ts[c]);
+     enc_expand(e, Ts[c]);
+     pos += Ts[c];
+   }
+@@ -2048,7 +2160,7 @@ std::string Qwen4Exp::formats_summary() const {
      if (q && q.q20)  // (streamed: deferred tensors, no buffers; their size as stored)
        bytes["Q2_0"] += size_t(q.w->numel()) * dtype_size(q.w->dtype) + size_t(q.s->numel()) * dtype_size(q.s->dtype);
      else if (q)
@@ -1257,7 +1573,7 @@ index bc3b4cf..cb47b23 100644
            q.w->buf.size + (q.dense() ? 0 : q.s->buf.size + q.b->buf.size);
    };
    add(embed_);
-@@ -2112,7 +2141,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir,
+@@ -2112,7 +2224,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir,
          t.weights += b;
          if (is_trunk_expert(name)) t.experts += b;
          if (name.find("embed_tokens") == std::string::npos && !is_mtp(name))
@@ -1266,7 +1582,7 @@ index bc3b4cf..cb47b23 100644
        }
      }
      closedir(d);
-@@ -2180,7 +2209,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
+@@ -2180,7 +2292,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
        else m.weights += al;
        if (name.find("lm_head.") != std::string::npos) lm_head += b;
        if (name.find("embed_tokens") == std::string::npos)
@@ -1276,10 +1592,28 @@ index bc3b4cf..cb47b23 100644
    }
    (void)table;
 diff --git a/src/model/qwen4_exp.h b/src/model/qwen4_exp.h
-index 6e2d4c2..6c2b9ec 100644
+index 6e2d4c2..04d844c 100644
 --- a/src/model/qwen4_exp.h
 +++ b/src/model/qwen4_exp.h
-@@ -159,7 +159,7 @@ class Qwen4Exp : public Qwen35 {
+@@ -119,6 +119,17 @@ class Qwen4Exp : public Qwen35 {
+   Buffer block_out() const { return yb_; }
+   Buffer injection() const { return injM_; }
+ 
++  // The Restricted / Unrestricted switch: run-time directional ablation, with the weights as they are. A pack folder
++  // may hold `ablation.json` (tools/littlebit_pack.py): k orthonormal directions and a run of layers. On: the
++  // directions are removed from the embedding, from the residual streams when they enter the first of those layers,
++  // and from everything those layers write, so the streams hold none of them up to the last one; the MTP head only
++  // drafts and runs as it is. Off (the default): no pass changes by a bit. The mode a folder was last switched to holds
++  // when its model is loaded again in this process (--idle-unload). Switch only between requests and with every
++  // cached state dropped (Engine::set_unrestricted): a state belongs to the mode it was computed in.
++  bool can_unrestrict() const { return abl_k_ > 0; }
++  bool unrestricted() const { return abl_on_; }
++  void set_unrestricted(bool on);
++
+   // ---- memory ----
+   std::unique_ptr<Seq> new_seq(int limit, int initial = -1) override;
+   bool reserve(Seq& s, int need) override;
+@@ -159,7 +170,7 @@ class Qwen4Exp : public Qwen35 {
    }
    void encode_logits_rows(Encoder& e, int T, const Buffer& out) override;
    // speculative decoding (qwen4_exp_spec.cpp)
@@ -1288,7 +1622,25 @@ index 6e2d4c2..6c2b9ec 100644
    size_t hidden_row_bytes() const override { return size_t(c4_.hc) * size_t(cfg_.hidden) * 4; }
    void encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const Buffer& h, int h_row0, int draft_out,
                    bool h_trunk = true) override;
-@@ -227,9 +227,11 @@ class Qwen4Exp : public Qwen35 {
+@@ -213,6 +224,17 @@ class Qwen4Exp : public Qwen35 {
+                       const Buffer& inj_out);
+   void enc_inject(Encoder& e, int R, const Buffer& X, const Buffer& inj);  // X += inj * y, y = 0 (yb_ rows)
+   void enc_expand(Encoder& e, int R);                     // x_ rows = 4 copies of the yb_ rows, yb_ = 0
++  // set_unrestricted(true): the directions removed from `rows` rows of hidden floats of b; nothing while off
++  void load_ablation(const std::string& dir);
++  void enc_ablate(Encoder& e, const Buffer& b, int rows);
++  // ... at the two places of layer i's passes: before its gated residual injects the mixer's output (yb_, and x_ at the
++  // first listed layer, whose streams the layers before it wrote), and after its MoE
++  void enc_ablate_mixer(Encoder& e, int i, int R);
++  void enc_ablate_moe(Encoder& e, int i, int R);
++  Buffer abl_r_;                 // the directions [8, hidden] (fp32, the unused ones zero)
++  int abl_k_ = 0, abl_lo_ = 0, abl_hi_ = -1;
++  bool abl_on_ = false;
++  std::string abl_dir_;
+   // R rows (verify / MTP history) of projections sharing x (rows x_ld floats apart) on the row kernels
+   // (zqwen4v.metal: a simdgroup per token row, the decode kernels' arithmetic per row): 4/8-bit segments in one
+   // dispatch, other formats one dispatch per format; y rows y_ld (0: N) floats apart
+@@ -227,9 +249,11 @@ class Qwen4Exp : public Qwen35 {
    bool exact_rows_ = false;  // encode_verify for a block drafter: enc_rows keeps every row bitwise a step's
    // the MoE of R rows of xrn_ into yb_ (router on the row kernels, the 512-expert top-k per row, the experts)
    void enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer);
@@ -1303,7 +1655,7 @@ index 6e2d4c2..6c2b9ec 100644
    q20::Experts q20_fetch(Encoder& e, const Layer& L, const Buffer& ids, uint32_t n, int T,
                           const std::function<void()>& between) override;
 diff --git a/src/model/qwen4_exp_spec.cpp b/src/model/qwen4_exp_spec.cpp
-index 52f2fb6..10a548d 100644
+index 52f2fb6..cbc4284 100644
 --- a/src/model/qwen4_exp_spec.cpp
 +++ b/src/model/qwen4_exp_spec.cpp
 @@ -87,7 +87,11 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
@@ -1400,7 +1752,15 @@ index 52f2fb6..10a548d 100644
    enc_rows(e, {{&L.sd, ys_}}, sgb_, R);
    exl3::enc_rows(e, exl3_experts(L), exl3_shape(), R, xrn_, ridx_, rwts_, ys_, hg_, hu_, hhalf_, yd_, yb_);
  }
-@@ -391,8 +415,14 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
+@@ -370,6 +394,7 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
+     pend_ = Pending{};
+   }
+   enc_embed(e, s.tok, pos, R, yb_);
++  enc_ablate(e, yb_, R);
+   enc_expand(e, R);
+   enc_verify_layers(e, s, pos, R, rows, ticket);
+   enc_hop(e, Remote::Kind::verify, s, pos, R);
+@@ -391,8 +416,14 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
    exact_rows_ = false;
  }
  
@@ -1415,7 +1775,18 @@ index 52f2fb6..10a548d 100644
    for (int i = lo_; i < hi_; ++i) {
      const Layer& L = layers_[size_t(i)];
      const Qwen4Layer& F = l4_[size_t(i)];
-@@ -481,6 +511,10 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const
+@@ -405,8 +436,10 @@ void Qwen4Exp::enc_verify_layers(Encoder& e, Seq& s, int pos, int R, const Buffe
+     enc_capture_mix(e, i - 1, pos, R, xrn_, uint32_t(D), false);
+     if (L.linear) enc_gdn4_rows(e, s, i, L, R);
+     else enc_attn4_rows(e, s, L, F, s.kc[size_t(i)], s.vc[size_t(i)], s.ixk[size_t(i)], s.ixb[size_t(i)], pos, R);
++    enc_ablate_mixer(e, i, R);
+     enc_gr_rows(e, F.gm, R, x_, 0, true, injA_, injM_, xrn_, uint32_t(D));
+     enc_moe4_rows(e, L, R, false);
++    enc_ablate_moe(e, i, R);
+     enc_capture4(e, i, pos, R);
+   }
+ }
+@@ -481,6 +514,10 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const
    e.dispatch(1, 1, 1, 1024);
  }
  
@@ -1426,6 +1797,132 @@ index 52f2fb6..10a548d 100644
  // MTP history of prompt rows [pos0, pos0 + R): pairs (pre-mix state of row h_row0 + r of the last prefill chunk,
  // token pos0 + 1 + r) through the head's attention, which fills its caches (nothing else of the layer is needed)
  void Qwen4Exp::encode_mtp_prefill(Encoder& e, Seq& s, int pos0, int R, int h_row0) {
+diff --git a/src/server/chat.html b/src/server/chat.html
+index 91bc85f..0c79ad4 100644
+--- a/src/server/chat.html
++++ b/src/server/chat.html
+@@ -28,6 +28,7 @@ header h1{margin:0;font-size:16px;font-weight:650;letter-spacing:-.01em}
+ .spacer{flex:1}
+ .tool{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);user-select:none}
+ .tool input{margin:0}
++.tool[hidden]{display:none}
+ .btn{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:5px 10px;font-size:13px}
+ .btn:hover{background:var(--soft)}
+ main{flex:1;overflow-y:auto}
+@@ -94,6 +95,7 @@ dialog .btn{justify-self:end}
+   </div>
+   <span class="spacer"></span>
+   <label class="tool" title="Let the model reason before it answers"><input type="checkbox" id="think" checked> Thinking</label>
++  <label class="tool" id="unrestricted-tool" title="Off: the model as it was made. On: it rarely refuses. Applies to every app using this server." hidden><input type="checkbox" id="unrestricted"> Unrestricted</label>
+   <button class="btn" id="new" type="button">New chat</button>
+ </header>
+ <main id="scroll"><div id="log" aria-label="Conversation"></div></main>
+@@ -283,6 +285,39 @@ log.addEventListener("click", (e) => {
+ 
+ // ---- talking to the server
+ let switching = false;
++// The Restricted / Unrestricted switch, shown only for a model that has one (GET /littlebit/unrestricted). The server keeps
++// the state, for every client; a switch waits there for the replies that run.
++let modeBusy = false;
++function showMode(j) {
++  $("unrestricted-tool").hidden = !(j && j.available);
++  $("unrestricted").checked = !!(j && j.on);
++}
++async function loadMode() {
++  if (modeBusy) return;
++  try {
++    const r = await fetch("/littlebit/unrestricted", { headers: headers() });
++    const j = r.ok ? await r.json() : null;
++    if (!modeBusy) showMode(j);
++  } catch {}
++}
++$("unrestricted").onchange = async () => {
++  const box = $("unrestricted"), want = box.checked;
++  modeBusy = box.disabled = true;
++  $("status").textContent = "Switching.";
++  try {
++    const r = await fetch("/littlebit/unrestricted", { method: "POST", headers: headers(), body: JSON.stringify({ on: want }) });
++    const j = await r.json();
++    if (!r.ok) throw new Error((j.error && j.error.message) || "HTTP " + r.status);
++    showMode(j);
++    $("status").textContent = j.on ? "Unrestricted." : "Restricted.";
++  } catch (err) {
++    box.checked = !want;
++    alert("Could not switch: " + err.message);
++  } finally {
++    modeBusy = box.disabled = false;
++  }
++};
++window.addEventListener("focus", loadMode);
+ async function loadModel() {
+   try {
+     let r = await fetch("/v1/models", { headers: headers() });
+@@ -335,6 +370,7 @@ async function loadModel() {
+       sel.appendChild(o);
+     }
+     sel.disabled = false;
++    loadMode();
+   } catch {
+     $("model").textContent = "server not reachable";
+     const sel = $("model-select");
+diff --git a/src/server/main.cpp b/src/server/main.cpp
+index ea603ea..a11e1e5 100644
+--- a/src/server/main.cpp
++++ b/src/server/main.cpp
+@@ -1650,6 +1650,53 @@ int ni::server::run_service(Options o) {
+     res.set_content(j.dump(), "application/json");
+   });
+ 
++  // The Restricted / Unrestricted switch of a pack with refusal directions (Engine::set_unrestricted), as Snug's own
++  // server answers it: GET -> {"available", "on"}, POST {"on": bool} switches once the running replies have ended. While the
++  // model is released (--idle-unload) or loading, GET answers what it last said.
++  auto last_mode = std::make_shared<std::pair<std::atomic<bool>, std::atomic<bool>>>();
++  if (auto eng = model_mgr->current_engine()) last_mode->first = eng->can_unrestrict(), last_mode->second = eng->unrestricted();
++  auto mode_json = [last_mode](const Engine* eng) {
++    if (eng) last_mode->first = eng->can_unrestrict(), last_mode->second = eng->unrestricted();
++    return json{{"available", last_mode->first.load()}, {"on", last_mode->second.load()}}.dump();
++  };
++  auto get_mode = [model_mgr, mode_json](const httplib::Request&, httplib::Response& res) {
++    res.set_content(mode_json(model_mgr->peek_engine().get()), "application/json");
++  };
++  auto set_mode = [model_mgr, mode_json](const httplib::Request& req, httplib::Response& res) {
++    const json b = json::parse(req.body, nullptr, false);
++    if (!b.is_object() || !b.contains("on") || !b["on"].is_boolean()) {
++      res.status = 400;
++      res.set_content(api::dump(api::chat_error("expected {\"on\": true or false}")), "application/json");
++      return;
++    }
++    ModelManager::Error err;
++    auto guard = model_mgr->acquire_request(model_mgr->current_model_id(), &err);
++    if (!guard) {
++      const bool busy = err.code == ModelManager::Error::Code::Busy;
++      res.status = busy ? 503 : 400;
++      if (busy) res.set_header("Retry-After", std::to_string(err.retry_s));
++      res.set_content(api::dump(api::chat_error("Model error: " + err.message)), "application/json");
++      return;
++    }
++    try {
++      if (!guard->engine().set_unrestricted(b["on"].get<bool>())) {
++        res.status = 400;
++        res.set_content(api::dump(api::chat_error("this model has no unrestricted switch (no ablation.json in its folder)")),
++                        "application/json");
++        return;
++      }
++    } catch (const std::exception& ex) {
++      res.status = 500;
++      res.set_content(api::dump(api::chat_error(ex.what())), "application/json");
++      return;
++    }
++    res.set_content(mode_json(&guard->engine()), "application/json");
++  };
++  for (const char* path : {"/littlebit/unrestricted", "/v1/littlebit/unrestricted"}) {
++    srv.Get(path, get_mode);
++    srv.Post(path, set_mode);
++  }
++
+   // After a reply: prefill the conversation as its next request will render it (NI_HISTORY_PREFILL), in its own thread
+   auto prefill_after = [model_mgr](const ChatRequest& r, const ChatResult& out) {
+     model_mgr->prefill_after(r, out);
 diff --git a/tools/fn_eval.cpp b/tools/fn_eval.cpp
 index 47cb521..3f85731 100644
 --- a/tools/fn_eval.cpp
@@ -1721,10 +2218,10 @@ index 0000000..5351be7
 +print(f"{a.out}: {sum(v.nbytes for v in t.values()) / 1e9:.2f} GB")
 diff --git a/tools/littlebit_pack.py b/tools/littlebit_pack.py
 new file mode 100644
-index 0000000..66736ea
+index 0000000..8de585c
 --- /dev/null
 +++ b/tools/littlebit_pack.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,196 @@
 +#!/usr/bin/env python3
 +"""A Kapitsa model folder for a Snug (LittleBit-NL) build of Qwen3.8-Flash-Next or Qwen4-35B-A3B (the same layout, smaller).
 +
@@ -1830,6 +2327,25 @@ index 0000000..66736ea
 +    return quant, w.size
 +
 +
++def ablation(snug, out):
++    """ablation.npz of a Snug build (its refusal directions) as ablation.json, which gives the model its Restricted /
++    Unrestricted switch (Qwen4Exp::set_unrestricted); False when the build has none."""
++    path = os.path.join(snug, "ablation.npz")
++    if not os.path.exists(path):
++        return False
++    with np.load(path, allow_pickle=False) as z:
++        dirs, layers = z["dirs"].astype(np.float32), sorted(int(i) for i in z["layers"])
++        alpha = float(z["alpha"]) if "alpha" in z.files else 1.0
++        about = str(z["cfg"]) if "cfg" in z.files else ""
++    if alpha != 1.0 or layers != list(range(layers[0], layers[-1] + 1)):
++        raise SystemExit(f"{path}: only alpha 1 over one run of layers (alpha {alpha}, layers {layers})")
++    if np.abs(dirs @ dirs.T - np.eye(len(dirs))).max() > 1e-4:
++        dirs = np.linalg.qr(dirs.astype(np.float64).T)[0].T.astype(np.float32)
++    with open(os.path.join(out, "ablation.json"), "w") as f:
++        json.dump({"layers": [layers[0], layers[-1]], "source": about, "directions": [[float(v) for v in d] for d in dirs]}, f)
++    return True
++
++
 +def main():
 +    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 +    ap.add_argument("--snug", required=True)
@@ -1837,8 +2353,16 @@ index 0000000..66736ea
 +    ap.add_argument("--source")
 +    ap.add_argument("--recipe", default="8,hc=6,shared=6,embed=6,mtp_experts=3", help="qwen4_exp_pack.Recipe's spec")
 +    ap.add_argument("--workers", type=int, default=4)
++    ap.add_argument("--ablation-only", action="store_true", help="only write ablation.json into a pack made before")
 +    a = ap.parse_args()
 +    snug, out = os.path.expanduser(a.snug), os.path.expanduser(a.out)
++    if a.ablation_only:
++        if not os.path.exists(os.path.join(out, "config.json")):
++            raise SystemExit(f"no pack at {out}")
++        if not ablation(snug, out):
++            raise SystemExit(f"no ablation.npz in {snug}")
++        print(f"wrote {os.path.join(out, 'ablation.json')}")
++        return
 +    meta = json.load(open(os.path.join(snug, "littlebit_nl.json")))
 +    source = os.path.expanduser(a.source or meta.get("external_source") or meta.get("source_model") or "")
 +    if not os.path.exists(os.path.join(source, "config.json")):
@@ -1879,6 +2403,8 @@ index 0000000..66736ea
 +              "generation_config.json", "ngram_q6.json"):
 +        if os.path.exists(os.path.join(snug, f)):
 +            shutil.copy(os.path.join(snug, f), os.path.join(out, f))
++    if ablation(snug, out):
++        qp.log("ablation.json: the restricted / unrestricted switch")
 +    d = recipe.default
 +    top = {"group_size": d["group_size"], "bits": d["bits"], "mode": "affine"}
 +    top.update({k: v for k, v in quant.items() if v != {"bits": d["bits"], "group_size": d["group_size"]}})

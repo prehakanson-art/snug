@@ -40,6 +40,24 @@ NI_HC_WIDE=1 ~/.local/bin/kapitsa-littlebit serve --private --local --slots 1 --
   `~/Documents/littlebits/littlebit-mac/runs/fnext-A`. Argus starts it by itself.
 - Only the binary and the pack folder are needed on another Mac, no Python and no compiler. Copy with `rsync`.
 
+### Restricted / Unrestricted
+
+A Snug run with an `ablation.npz` (refusal directions) gets a switch, off by default. The weights stay as they are: while
+it is on, the directions are taken out of what the listed layers write.
+
+```bash
+uv run python runs/kapitsa-src/tools/littlebit_pack.py --ablation-only --snug runs/<id>/model --out <pack folder>
+curl localhost:8000/littlebit/unrestricted                                   # {"available":true,"on":false}
+curl localhost:8000/littlebit/unrestricted -d '{"on":true}'                  # waits for a running reply, then switches
+```
+
+- A new pack gets the file (`ablation.json`) by itself. The chat page shows an "Unrestricted" box, and Argus its toggle.
+- Checked on Flash-Next: off is word for word the Kapitsa without the switch; 102 of 104 held-out test prompts refused
+  with it off, 4 of 104 with it on (Snug's own runtime: 99% and 5%); the same text with and without drafts in both modes;
+  ~34 tok/s in both, within the noise of three short prompts. Tool use and maths with it on were measured in Snug's runtime only (94% -> 94%, 82% -> 80%).
+- Saved prompts are kept apart per mode, in memory and on the SSD. The mode survives an idle unload, not a restart.
+- Code: `hc_ablate` (`zqwen4v.metal`), `Qwen4Exp::set_unrestricted` and `enc_ablate*`, `Engine::set_unrestricted`.
+
 ## What the port reads, and what it doesn't
 
 | part of a Snug pack | Kapitsa |
