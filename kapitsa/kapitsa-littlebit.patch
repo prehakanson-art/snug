@@ -1,0 +1,1894 @@
+diff --git a/src/kernels/lbnlmoe.metal b/src/kernels/lbnlmoe.metal
+new file mode 100644
+index 0000000..7a2a757
+--- /dev/null
++++ b/src/kernels/lbnlmoe.metal
+@@ -0,0 +1,413 @@
++#include "common.h"
++
++// ---- Routed experts in LittleBit-NL (Snug's trellis format for Qwen3.8-Flash-Next and Qwen4-35B-A3B; src/model/moe_lbnl.h) ----
++// A projection [out, in] of one expert is codes [out][in / 32][k] uint32, k = 2..5 bits a weight and its own rate per
++// expert. A tile is 4 rows x one 32-input chunk: a tail-biting bitshift trellis of 16-bit states read row by row, k bits
++// a step and one weight (k >= 3), or 4 bits a step and two weights (k = 2). A state's weight is the "3INST" codebook's:
++// two halves from one LCG round of the state. The projection of x is
++//   y = sig_out * H^T (scale * C (H (sig_in * x)))
++// H = H20 (Paley) x Sylvester, or Sylvester alone (powers of two), orthonormal; sig_in / sig_out are the layer's (all its experts share them), scale is per
++// expert and output row. So the input transform runs once a token, and the down projections of a token's experts are
++// summed before one output transform.
++//
++// Snug packs a step's symbol least significant bit first. lbnl_repack (once, at load, in place) rewrites every chunk
++// most significant first, so a state is 16 adjacent bits of the stream: one shift and a mask instead of carrying the
++// state from weight to weight, and any weight can be read alone (the prefill tiles do).
++
++struct LbnlParams {
++  uint D, I, k;  // hidden, expert width, top-k
++  uint rows;     // rows of the pass
++};
++
++constant constexpr uint kLbA = 89226354u, kLbB = 64248484u;
++constant constexpr uint kLbOff = 0x0fffffffu;  // info: the expert's word offset, its rate in the top 4 bits
++
++// The codebook: an LCG round of the state (c), masked and xored into two halves; V = 2 states take a second round
++NI_INLINE uint lb_lcg(uint s) { return s * kLbA + kLbB; }
++NI_INLINE half2 lb_code(uint c) { return as_type<half2>((c & 0x8FFF8FFFu) ^ 0x3B603B60u); }
++NI_INLINE float lb_val(uint c) {
++  const half2 h = lb_code(c);
++  return float(h.x) + float(h.y);
++}
++
++// One expert's chunks rewritten in place (grid: chunks of the projection, experts)
++[[kernel]] void lbnl_repack(device uint* codes [[buffer(0)]], const device uint* info [[buffer(1)]],
++                            uint2 gid [[thread_position_in_grid]]) {
++  const uint k = info[gid.y] >> 28, ks = k == 2 ? 4 : k, steps = k * 32 / ks;
++  device uint* p = codes + (info[gid.y] & kLbOff) + gid.x * k;
++  uint w[6] = {0, 0, 0, 0, 0, 0}, o[6] = {0, 0, 0, 0, 0, 0};
++  for (uint i = 0; i < k; ++i) w[i] = p[i];
++  for (uint t = 0; t < steps; ++t) {
++    const uint pos = t * ks, wi = pos >> 5, off = pos & 31;
++    uint v = w[wi] >> off;
++    if (off + ks > 32) v |= w[wi + 1] << (32 - off);
++    v &= (1u << ks) - 1u;
++    if (off + ks <= 32) {
++      o[wi] |= v << (32 - off - ks);
++    } else {
++      o[wi] |= v >> (off + ks - 32);
++      o[wi + 1] |= v << (64 - off - ks);
++    }
++  }
++  for (uint i = 0; i < k; ++i) p[i] = o[i];
++}
++
++// ---- The transforms ----
++
++// H20's rows (and columns): bit c set where the entry is -1
++constant uint kLbH20[20] = {0x00000u, 0x9ea19u, 0x3d433u, 0x7a865u, 0xf50c9u, 0xea193u, 0xd4327u,
++                               0xa864fu, 0x50c9fu, 0xa193du, 0x4327bu, 0x864f5u, 0x0c9ebu, 0x193d5u,
++                               0x327a9u, 0x64f51u, 0xc9ea1u, 0x93d43u, 0x27a87u, 0x4f50du};
++constant uint kLbH20T[20] = {0xffffeu, 0x615e4u, 0xc2bc8u, 0x85792u, 0x0af26u, 0x15e4cu, 0x2bc98u,
++                                0x57930u, 0xaf260u, 0x5e4c2u, 0xbc984u, 0x7930au, 0xf2614u, 0xe4c2au,
++                                0xc9856u, 0x930aeu, 0x2615eu, 0x4c2bcu, 0x98578u, 0x30af2u};
++
++// Sylvester's 16 (symmetric): the same form for rows that are powers of two
++constant uint kLbH16[16] = {0x0000u, 0xaaaau, 0xccccu, 0x6666u, 0xf0f0u, 0x5a5au, 0x3c3cu, 0x9696u,
++                            0xff00u, 0x55aau, 0x33ccu, 0x9966u, 0x0ff0u, 0xa55au, 0xc33cu, 0x6996u};
++
++// The block stage of a transform of B blocks: B = 20 (Flash-Next: 2560 and 640) or 16 (Qwen4-35B-A3B: 2048 and 512)
++template <uint B>
++NI_INLINE uint lb_hrow(uint a) { return B == 20 ? kLbH20[a] : kLbH16[a]; }
++template <uint B>
++NI_INLINE uint lb_hcol(uint a) { return B == 20 ? kLbH20T[a] : kLbH16[a]; }
++
++// sum_c +-v[c] over the B blocks of a transformed row (tb: B blocks of Q values): output block a, position pos
++template <uint B, typename V>
++NI_INLINE V lb_hblk(threadgroup const float* tb, uint Q, uint pos, uint mask) {
++  V acc = V(0.0f);
++  for (uint c = 0; c < B; ++c) {
++    const V t = *(threadgroup const V*)(tb + c * Q + pos);
++    acc += select(t, -t, bool((mask >> c) & 1u));
++  }
++  return acc;
++}
++
++// Sylvester butterflies of 128 values a simdgroup holds, 4 a lane (as exl3_h128, unscaled)
++NI_INLINE float4 lb_fwht128(float4 v, uint lane) {
++  v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
++  v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
++  for (ushort h = 1; h < 32; h <<= 1) {
++    const float4 o = simd_shuffle_xor(v, h);
++    v = (lane & h) ? o - v : v + o;
++  }
++  return v;
++}
++// ... of 32 values, one a lane, for every component
++template <typename V>
++NI_INLINE V lb_fwht32(V v, uint lane) {
++  for (ushort h = 1; h < 32; h <<= 1) {
++    const V o = simd_shuffle_xor(v, h);
++    v = (lane & h) ? o - v : v + o;
++  }
++  return v;
++}
++
++// 1 / sqrt(D) and 1 / sqrt(I): D = 128 B, I = 32 B
++template <uint B>
++constexpr float lb_sd() { return B == 20 ? 0.019764235376052370f : 0.022097086912079608f; }
++template <uint B>
++constexpr float lb_si() { return B == 20 ? 0.039528470752104741f : 0.044194173824159216f; }
++
++// x~ = H (sig_in * x) for rows of D = 128 B: a threadgroup of 32 B a row
++template <uint B, typename X, typename Y>
++[[kernel]] void lbnl_in(const device X* x [[buffer(0)]], const device half* sig [[buffer(1)]],
++                        device Y* out [[buffer(2)]], constant LbnlParams& p [[buffer(3)]],
++                        threadgroup float* tb [[threadgroup(0)]], uint r [[threadgroup_position_in_grid]],
++                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint c0 = sg * 128 + lane * 4;
++  const device X* xr = x + ulong(r) * p.D + c0;
++  float4 v = float4(float(xr[0]), float(xr[1]), float(xr[2]), float(xr[3])) *
++             float4(*(const device half4*)(sig + c0));
++  *(threadgroup float4*)(tb + c0) = lb_fwht128(v, lane);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  v = lb_hblk<B, float4>(tb, 128, lane * 4, lb_hrow<B>(sg)) * lb_sd<B>();
++  device Y* o = out + ulong(r) * p.D + c0;
++  for (int m = 0; m < 4; ++m) o[m] = Y(v[m]);
++}
++template [[host_name("lbnl_in_f")]] [[kernel]] decltype(lbnl_in<20, float, float>) lbnl_in<20, float, float>;
++template [[host_name("lbnl_in_h")]] [[kernel]] decltype(lbnl_in<20, half, half>) lbnl_in<20, half, half>;
++template [[host_name("lbnl_in_f_16")]] [[kernel]] decltype(lbnl_in<16, float, float>) lbnl_in<16, float, float>;
++template [[host_name("lbnl_in_h_16")]] [[kernel]] decltype(lbnl_in<16, half, half>) lbnl_in<16, half, half>;
++
++// Between gate / up and down for row s (a slot, or a sorted pair): g, u = sig_out * H^T (hg, hu), m = silu(g) u, and the
++// down projection's input H (sig_in_d * m). A threadgroup of 8 B a row; fp32 through, Y the type stored
++template <uint B, typename Y>
++[[kernel]] void lbnl_mid(const device float* hg [[buffer(0)]], const device float* hu [[buffer(1)]],
++                         const device half* gso [[buffer(2)]], const device half* uso [[buffer(3)]],
++                         const device half* dsi [[buffer(4)]], device Y* md [[buffer(5)]],
++                         constant LbnlParams& p [[buffer(6)]], threadgroup float* tb [[threadgroup(0)]],
++                         uint s [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                         uint lane [[thread_index_in_simdgroup]]) {
++  // lane: position in the blocks of 32; a simdgroup holds blocks 4 sg .. 4 sg + 3
++  const ulong o = ulong(s) * p.I;
++  threadgroup float* tu = tb + 32 * B;
++  float4 g, u;
++  for (uint m = 0; m < 4; ++m) {
++    const uint c = (sg * 4 + m) * 32 + lane;
++    g[m] = hg[o + c], u[m] = hu[o + c];
++  }
++  g = lb_fwht32(g, lane);
++  u = lb_fwht32(u, lane);
++  for (uint m = 0; m < 4; ++m) {
++    const uint c = (sg * 4 + m) * 32 + lane;
++    tb[c] = g[m], tu[c] = u[m];
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  g = u = 0.0f;
++  const uint4 mk(lb_hcol<B>(sg * 4), lb_hcol<B>(sg * 4 + 1), lb_hcol<B>(sg * 4 + 2), lb_hcol<B>(sg * 4 + 3));
++  for (uint c = 0; c < B; ++c) {
++    const float a = tb[c * 32 + lane], b = tu[c * 32 + lane];
++    const bool4 neg = bool4((mk >> c) & 1u);
++    g += select(float4(a), float4(-a), neg);
++    u += select(float4(b), float4(-b), neg);
++  }
++  float4 d;
++  for (uint m = 0; m < 4; ++m) {
++    const uint c = (sg * 4 + m) * 32 + lane;
++    const float gv = g[m] * lb_si<B>() * float(gso[c]), uv = u[m] * lb_si<B>() * float(uso[c]);
++    d[m] = silu(gv) * uv * float(dsi[c]);
++  }
++  d = lb_fwht32(d, lane);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint m = 0; m < 4; ++m) tb[(sg * 4 + m) * 32 + lane] = d[m];
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  d = 0.0f;
++  const uint4 mf(lb_hrow<B>(sg * 4), lb_hrow<B>(sg * 4 + 1), lb_hrow<B>(sg * 4 + 2), lb_hrow<B>(sg * 4 + 3));
++  for (uint c = 0; c < B; ++c) {
++    const float a = tb[c * 32 + lane];
++    d += select(float4(a), float4(-a), bool4((mf >> c) & 1u));
++  }
++  for (uint m = 0; m < 4; ++m) md[o + (sg * 4 + m) * 32 + lane] = Y(d[m] * lb_si<B>());
++}
++template [[host_name("lbnl_mid_f")]] [[kernel]] decltype(lbnl_mid<20, float>) lbnl_mid<20, float>;
++template [[host_name("lbnl_mid_h")]] [[kernel]] decltype(lbnl_mid<20, half>) lbnl_mid<20, half>;
++template [[host_name("lbnl_mid_f_16")]] [[kernel]] decltype(lbnl_mid<16, float>) lbnl_mid<16, float>;
++template [[host_name("lbnl_mid_h_16")]] [[kernel]] decltype(lbnl_mid<16, half>) lbnl_mid<16, half>;
++
++// A token's sum: y[r] += sig_out_d * H^T (sum_j wts[r, j] yd[r k + j]) + wts[r, k] ys[r] (ys: the shared expert's output).
++// A threadgroup of 32 B a token
++template <uint B>
++[[kernel]] void lbnl_fin(const device float* yd [[buffer(0)]], const device half* sig [[buffer(1)]],
++                         const device float* wts [[buffer(2)]], const device float* ys [[buffer(3)]],
++                         device float* y [[buffer(4)]], constant LbnlParams& p [[buffer(5)]],
++                         threadgroup float* tb [[threadgroup(0)]], uint r [[threadgroup_position_in_grid]],
++                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint c0 = sg * 128 + lane * 4;
++  const device float* w = wts + r * (p.k + 1);
++  float4 v = 0.0f;
++  for (uint j = 0; j < p.k; ++j) v += w[j] * *(const device float4*)(yd + ulong(r * p.k + j) * p.D + c0);
++  *(threadgroup float4*)(tb + c0) = lb_fwht128(v, lane);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  v = lb_hblk<B, float4>(tb, 128, lane * 4, lb_hcol<B>(sg)) * lb_sd<B>() * float4(*(const device half4*)(sig + c0));
++  const ulong o = ulong(r) * p.D + c0;
++  *(device float4*)(y + o) += v + w[p.k] * *(const device float4*)(ys + o);
++}
++template [[host_name("lbnl_fin")]] [[kernel]] decltype(lbnl_fin<20>) lbnl_fin<20>;
++template [[host_name("lbnl_fin_16")]] [[kernel]] decltype(lbnl_fin<16>) lbnl_fin<16>;
++
++// ---- Decode / verify: one expert's projection of one row ----
++
++// 4 rows of a 32-input chunk (one trellis tile) times the chunk's inputs. Every state is 16 bits of the stream ending in
++// word w: inside the word, or across it and the one before (m)
++template <uint K>
++NI_INLINE float4 lb_tile_dot(const device uint* c0, uint stride, thread const float* xv) {
++  constexpr uint V = K == 2 ? 2 : 1, KS = K * V;
++  uint prev = c0[3 * stride + K - 1];
++  float4 out;
++#pragma clang loop unroll(full)
++  for (uint r = 0; r < 4; ++r) {
++    const device uint* p = c0 + r * stride;
++    float acc = 0.0f;
++#pragma clang loop unroll(full)
++    for (uint w = 0; w < K; ++w) {
++      const uint b = p[w], m = (prev << 16) | (b >> 16);
++      prev = b;
++#pragma clang loop unroll(full)
++      for (uint q = 0; q < 11; ++q) {
++        const uint e = KS * (w * 32 / KS + q + 1);  // the q-th step ending past word w's first bit (11: k = 3)
++        if (e <= w * 32 + 32 && e > w * 32) {
++          const uint eb = e - w * 32, x = (w * 32 / KS + q) * V;
++          const uint st = eb >= 16 ? (b >> (32 - eb)) & 0xffffu : (m >> (16 - eb)) & 0xffffu;
++          const uint c = lb_lcg(st);
++          half2 h = lb_code(c);
++          acc = fma(float(h.x), xv[x], acc);
++          acc = fma(float(h.y), xv[x], acc);
++          if (V == 2) {
++            h = lb_code(lb_lcg(c));
++            acc = fma(float(h.x), xv[x + 1], acc);
++            acc = fma(float(h.y), xv[x + 1], acc);
++          }
++        }
++      }
++    }
++    out[r] = acc;
++  }
++  return out;
++}
++
++// RG groups of 4 rows (from row0) by one simdgroup: its lanes stride over the groups' chunks
++template <uint K, uint IN, uint RG>
++NI_INLINE void lb_rows(const device uint* codes, uint row0, const device float* x, thread float4* acc, uint lane) {
++  constexpr uint NCH = IN / 32;
++  for (uint i = lane; i < RG * NCH; i += 32) {
++    const uint rg = i / NCH, c = i - rg * NCH;
++    float xv[32];
++    const device float4* x4 = (const device float4*)(x + c * 32);
++#pragma clang loop unroll(full)
++    for (uint q = 0; q < 8; ++q) {
++      const float4 v = x4[q];
++      xv[4 * q] = v.x, xv[4 * q + 1] = v.y, xv[4 * q + 2] = v.z, xv[4 * q + 3] = v.w;
++    }
++    const float4 a = lb_tile_dot<K>(codes + ((row0 + 4 * rg) * NCH + c) * K, NCH * K, xv);
++#pragma clang loop unroll(full)
++    for (uint g = 0; g < RG; ++g)
++      if (g == rg) acc[g] += a;
++  }
++}
++
++// Slot s's expert (idx[s]) times its input row: x[s / k] for gate / up (ROWX: x~ [R, D], one a token), x[s] for down.
++// y[s] = scale * C x. grid: (out / (4 RG SG), slots, gate / up) of SG simdgroups. (A core wants many short threads
++// here: 32 rows a simdgroup, its lanes 5 or 20 tiles each (Flash-Next), is 12% slower on an M1 Max.)
++template <uint IN, uint RG, uint SG, bool ROWX>
++[[kernel]] void lbnl_mv(const device uint* gc [[buffer(0)]], const device uint* gi [[buffer(1)]],
++                        const device half* gs [[buffer(2)]], const device uint* uc [[buffer(3)]],
++                        const device uint* ui [[buffer(4)]], const device half* us [[buffer(5)]],
++                        const device float* x [[buffer(6)]], const device uint* idx [[buffer(7)]],
++                        device float* yg [[buffer(8)]], device float* yu [[buffer(9)]],
++                        constant LbnlParams& p [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]],
++                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint out = ROWX ? p.I : p.D, s = tg.y, e = idx[s];
++  const uint row0 = (tg.x * SG + sg) * 4 * RG;
++  if (row0 >= out) return;
++  const bool up = tg.z != 0;
++  const uint in = up ? ui[e] : gi[e], kb = in >> 28;
++  const device uint* codes = (up ? uc : gc) + (in & kLbOff);
++  const device float* xr = x + ulong(ROWX ? s / p.k : s) * IN;
++  float4 acc[RG];
++#pragma clang loop unroll(full)
++  for (uint g = 0; g < RG; ++g) acc[g] = 0.0f;
++  if (kb == 2) lb_rows<2, IN, RG>(codes, row0, xr, acc, lane);
++  else if (kb == 3) lb_rows<3, IN, RG>(codes, row0, xr, acc, lane);
++  else if (kb == 4) lb_rows<4, IN, RG>(codes, row0, xr, acc, lane);
++  else lb_rows<5, IN, RG>(codes, row0, xr, acc, lane);
++  const device half* sc = (up ? us : gs) + ulong(e) * out + row0;
++  device float* y = (up ? yu : yg) + ulong(s) * out + row0;
++#pragma clang loop unroll(full)
++  for (uint g = 0; g < RG; ++g) {
++    const float4 a = simd_sum(acc[g]);
++    if (lane == 0) *(device float4*)(y + 4 * g) = a * float4(*(const device half4*)(sc + 4 * g));
++  }
++}
++#ifndef LB_GRG
++#define LB_GRG 2
++#define LB_GSG 8
++#define LB_DRG 4
++#define LB_DSG 8
++#endif
++template [[host_name("lbnl_gu")]] [[kernel]] decltype(lbnl_mv<2560, LB_GRG, LB_GSG, true>) lbnl_mv<2560, LB_GRG, LB_GSG, true>;
++template [[host_name("lbnl_dn")]] [[kernel]] decltype(lbnl_mv<640, LB_DRG, LB_DSG, false>) lbnl_mv<640, LB_DRG, LB_DSG, false>;
++template [[host_name("lbnl_gu_16")]] [[kernel]] decltype(lbnl_mv<2048, LB_GRG, LB_GSG, true>) lbnl_mv<2048, LB_GRG, LB_GSG, true>;
++template [[host_name("lbnl_dn_16")]] [[kernel]] decltype(lbnl_mv<512, LB_DRG, LB_DSG, false>) lbnl_mv<512, LB_DRG, LB_DSG, false>;
++
++// ---- Prefill: moe_bucket3's tiles of <= BM sorted rows of one expert ----
++// tiles[3 i] = (expert, begin, end) of sorted rows; xrows[s] the token of sorted row s, yrows[s] its pair
++
++struct LbnlMm {
++  uint in, out;
++  uint gather;   // x rows by xrows (tokens), else the sorted rows themselves
++  uint scatter;  // y rows by yrows (pairs), else the sorted rows themselves
++};
++
++// The weights at inputs col, col + 1 (col even) of a row's chunk r (k words); prev: the last word of the row before in
++// the tile
++NI_INLINE half2 lb_pair(const device uint* r, uint prev, uint k, uint col) {
++  const uint e = k == 2 ? 2 * (col + 2) : k * (col + 2), wi = (e - 1) >> 5;
++  const uint b = r[wi], a = wi ? r[wi - 1] : prev, off = (32 - (e & 31)) & 31;
++  const uint v = (b >> off) | ((a << 1) << (31 - off));  // the 32 bits ending at e
++  const uint c1 = lb_lcg(v & 0xffffu);
++  if (k == 2) return half2(half(lb_val(c1)), half(lb_val(lb_lcg(c1))));
++  return half2(half(lb_val(lb_lcg((v >> k) & 0xffffu))), half(lb_val(c1)));
++}
++
++// 64 outputs by <= BM rows: a simdgroup takes 16 outputs and every row, each lane decoding the weights its registers of
++// the 8 x 8 blocks hold, straight from the stream. grid (out / 64, max tiles, gate / up) of 4 simdgroups
++template <uint BM>
++[[kernel]] void lbnl_mm(const device uint* gc [[buffer(0)]], const device uint* gi [[buffer(1)]],
++                        const device half* gs [[buffer(2)]], const device uint* uc [[buffer(3)]],
++                        const device uint* ui [[buffer(4)]], const device half* us [[buffer(5)]],
++                        const device half* x [[buffer(6)]], const device uint* tiles [[buffer(7)]],
++                        const device uint* ntiles [[buffer(8)]], const device uint* xrows [[buffer(9)]],
++                        const device uint* yrows [[buffer(10)]], device float* yg [[buffer(11)]],
++                        device float* yu [[buffer(12)]], constant LbnlMm& p [[buffer(13)]],
++                        uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
++                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  if (tg.y >= ntiles[0]) return;
++  constexpr uint LD = 72, PF = BM / 8;
++  alignas(16) threadgroup half Xs[BM * LD];
++  const uint e = tiles[tg.y * 3], b0 = tiles[tg.y * 3 + 1], nr = tiles[tg.y * 3 + 2] - b0, nf = (nr + 7) / 8;
++  const bool up = tg.z != 0;
++  const uint in = up ? ui[e] : gi[e], k = in >> 28, nch = p.in / 32;
++  const device uint* codes = (up ? uc : gc) + (in & kLbOff);
++  const uint R0 = tg.x * 64 + sg * 16;
++  // the lane's place in an 8 x 8 block: row fm, columns fn and fn + 1
++  const uint qid = lane / 4, fm = (qid & 4) + (lane / 2) % 4, fn = (qid & 2) * 2 + (lane % 2) * 2;
++  simdgroup_float8x8 acc[2][PF];
++#pragma clang loop unroll(full)
++  for (uint f = 0; f < PF; ++f) acc[0][f] = acc[1][f] = simdgroup_float8x8(0);
++  for (uint cb = 0; cb < nch; cb += 2) {
++    for (uint t = tid; t < BM * 16; t += 128) {
++      const uint i = t / 16, q = t % 16;
++      half4 v = 0.0h;
++      if (i < nr) {
++        const uint xr = p.gather ? xrows[b0 + i] : b0 + i;
++        v = *(const device half4*)(x + ulong(xr) * p.in + cb * 32 + q * 4);
++      }
++      *(threadgroup half4*)(Xs + i * LD + q * 4) = v;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++#pragma clang loop unroll(full)
++    for (uint ch = 0; ch < 2; ++ch) {
++      half2 wv[2][4];
++#pragma clang loop unroll(full)
++      for (uint j = 0; j < 2; ++j) {
++        const uint row = R0 + j * 8 + fm, rp = (row & 3) ? row - 1 : row + 3;
++        const device uint* r = codes + (row * nch + cb + ch) * k;
++        const uint prev = codes[(rp * nch + cb + ch) * k + k - 1];
++#pragma clang loop unroll(full)
++        for (uint q = 0; q < 4; ++q) wv[j][q] = lb_pair(r, prev, k, fn + 8 * q);
++      }
++#pragma clang loop unroll(full)
++      for (uint q = 0; q < 4; ++q) {
++        simdgroup_half8x8 w0, w1;
++        w0.thread_elements()[0] = wv[0][q].x, w0.thread_elements()[1] = wv[0][q].y;
++        w1.thread_elements()[0] = wv[1][q].x, w1.thread_elements()[1] = wv[1][q].y;
++#pragma clang loop unroll(full)
++        for (uint f = 0; f < PF; ++f) {
++          if (f >= nf) continue;
++          simdgroup_half8x8 xf;
++          simdgroup_load(xf, Xs + f * 8 * LD + ch * 32 + q * 8, LD, ulong2(0, 0), true);
++          simdgroup_multiply_accumulate(acc[0][f], w0, xf, acc[0][f]);
++          simdgroup_multiply_accumulate(acc[1][f], w1, xf, acc[1][f]);
++        }
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++  const device half* sc = (up ? us : gs) + ulong(e) * p.out;
++  device float* y = up ? yu : yg;
++#pragma clang loop unroll(full)
++  for (uint j = 0; j < 2; ++j) {
++    const uint o = R0 + j * 8 + fm;
++    const float s = float(sc[o]);
++#pragma clang loop unroll(full)
++    for (uint f = 0; f < PF; ++f)
++#pragma clang loop unroll(full)
++      for (uint m = 0; m < 2; ++m) {
++        const uint i = f * 8 + fn + m;
++        if (i < nr) y[ulong(p.scatter ? yrows[b0 + i] : b0 + i) * p.out + o] = s * acc[j][f].thread_elements()[m];
++      }
++  }
++}
++template [[host_name("lbnl_mm32")]] [[kernel]] decltype(lbnl_mm<32>) lbnl_mm<32>;
++template [[host_name("lbnl_mm64")]] [[kernel]] decltype(lbnl_mm<64>) lbnl_mm<64>;
+diff --git a/src/kernels/zqwen4v.metal b/src/kernels/zqwen4v.metal
+index 9d7a314..19e8294 100644
+--- a/src/kernels/zqwen4v.metal
++++ b/src/kernels/zqwen4v.metal
+@@ -17,7 +17,7 @@ struct QmvtParams {
+   uint add[4];
+ };
+ 
+-template <int BITS, int NT, int ROWS, bool EXACT = false>
++template <int BITS, int NT, int ROWS, int EXACT = 0>
+ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales, const device bfloat* biases,
+                          const device float* x, uint x_ld, uint R, uint N, uint K, uint row0, uint lane,
+                          thread float (&acc)[ROWS][NT]) {
+@@ -28,7 +28,7 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales,
+   // BYTES (EXACT, 4 or 8 bits): the weights as their whole values and x unscaled, where the shift-free dequant
+   // multiplies q * 2^(BITS j) by x * 2^(-BITS j): the same real product, so every fused multiply-add rounds to the same
+   // float, for one or two conversions a word instead of a mask and a conversion a weight
+-  constexpr bool BYTES = EXACT && (BITS == 8 || BITS == 4);
++  constexpr bool BYTES = EXACT != 0 && (BITS == 8 || BITS == 4);
+   const uint wpr = K / PER_WORD, gpr = K / 64;
+   uint rows[ROWS];
+   for (int r = 0; r < ROWS; ++r) {
+@@ -80,7 +80,10 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales,
+       // every row is theirs to the bit (fn_check kernels: qmvpx_* R=2..8 == qmv2_multi_r2); the plain form lets
+       // fast math contract the token-interleaved sums differently (~2e-7 off) but runs ~20% faster (two dependent
+       // operations a step on each accumulator against one: M6, 132.8 vs 160.3 us a call at 5 rows)
+-      if (EXACT)
++      // EXACT 2: the M1's compiler adds the biases' term first (qmvpm: M1 Max, every logit of 256 verify rows its step's)
++      if (EXACT == 2)
++        for (int t = 0; t < NT; ++t) acc[r][t] = metal::fma(s, d[t], metal::fma(b, xsum[t], acc[r][t]));
++      else if (EXACT)
+         for (int t = 0; t < NT; ++t) acc[r][t] = metal::fma(b, xsum[t], metal::fma(s, d[t], acc[r][t]));
+       else
+         for (int t = 0; t < NT; ++t) acc[r][t] += s * d[t] + b * xsum[t];
+@@ -90,7 +93,7 @@ NI_INLINE void qmvt_rows(const device uint32_t* w, const device bfloat* scales,
+     for (int t = 0; t < NT; ++t) acc[r][t] = simd_sum(acc[r][t]);
+ }
+ 
+-template <int BITS, int NT, int ROWS, bool EXACT = false>
++template <int BITS, int NT, int ROWS, int EXACT = 0>
+ NI_INLINE void qmvt_store(const device uint32_t* w, const device bfloat* s, const device bfloat* b,
+                           const device float* x, device float* y, uint x_ld, uint y_ld, uint R, uint N, uint K,
+                           bool add, uint row0, uint lane) {
+@@ -700,7 +703,8 @@ NI_MOE4_DOWN(moe4_down_s, 2048)
+     if (p.bits[seg] == 8) qmvt_store<8, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane); \
+     else qmvt_store<4, NT, ROWS, EXACT>(W, S, B, xp, Y, p.x_ld, p.y_ld[seg], Rp, N, p.K, p.add[seg] != 0, row0, lane);  \
+   }
+-NI_QMVP_MULTI(qmvp_multi, false, 2, 4)
++NI_QMVP_MULTI(qmvp_multi, 0, 2, 4)
+ // bitwise the decode kernels (a block drafter's 4-8 verify rows): 2 token rows, 4 or 8 weight rows a simdgroup
+-NI_QMVP_MULTI(qmvpx_n2_r8, true, 2, 8)
+-NI_QMVP_MULTI(qmvpx_n2_r4, true, 2, 4)
++NI_QMVP_MULTI(qmvpx_n2_r8, 1, 2, 8)
++NI_QMVP_MULTI(qmvpx_n2_r4, 1, 2, 4)
++NI_QMVP_MULTI(qmvpm_n2_r4, 2, 2, 4)
+diff --git a/src/loader/weight_files.h b/src/loader/weight_files.h
+index dc939f6..8a6e8ab 100644
+--- a/src/loader/weight_files.h
++++ b/src/loader/weight_files.h
+@@ -22,7 +22,15 @@ inline bool is_qwen4_mtp_tensor(std::string_view name) {
+   return name.starts_with("mtp.") || name.starts_with("language_model.mtp.");
+ }
+ 
++// Snug's own layer files (layer_<NNN>.safetensors, linked into a pack by tools/littlebit_pack.py): LittleBit-NL tensors
++// under model.language_model.*, of which Kapitsa reads the routed experts; the pack's other files hold the rest
++inline bool is_littlebit_tensor(std::string_view name) { return name.starts_with("model.language_model."); }
++inline bool is_littlebit_expert(std::string_view name) {
++  return is_littlebit_tensor(name) && name.find(".mlp.experts.") != std::string_view::npos;
++}
++
+ inline bool qwen4_shard_accepts(std::string_view file, std::string_view tensor) {
++  if (is_littlebit_tensor(tensor) && file.starts_with("layer_")) return is_littlebit_expert(tensor);
+   return file != "mtp.safetensors" || is_qwen4_mtp_tensor(tensor);
+ }
+ 
+diff --git a/src/model/moe_lbnl.cpp b/src/model/moe_lbnl.cpp
+new file mode 100644
+index 0000000..b06ff25
+--- /dev/null
++++ b/src/model/moe_lbnl.cpp
+@@ -0,0 +1,210 @@
++#include "model/moe_lbnl.h"
++
++#include "util/log.h"
++
++#include <cmath>
++#include <cstring>
++
++namespace ni::lbnl {
++
++namespace {
++
++struct Params {  // LbnlParams
++  uint32_t D, I, k, rows;
++};
++
++struct MmParams {  // LbnlMm
++  uint32_t in, out, gather, scatter;
++};
++
++constexpr uint32_t kOffMask = 0x0fffffffu;
++
++// Blocks of the transforms' last stage (D = 128 B, I = 32 B), which names the kernels: 20 or 16
++uint32_t blocks(uint32_t D) { return D / 128; }
++std::string kernel(const char* fn, uint32_t D) { return blocks(D) == 20 ? fn : std::string(fn) + "_16"; }
++
++}  // namespace
++
++bool shapes_ok(const Shape& sh, const Experts& x, std::string* why) {
++  auto no = [why](const std::string& m) {
++    if (why) *why = m;
++    return false;
++  };
++  if (!(sh.D == 2560 && sh.I == 640) && !(sh.D == 2048 && sh.I == 512))
++    return no("the kernels take hidden 2560 with expert width 640 (Flash-Next) and 2048 with 512 (Qwen4-35B-A3B)");
++  if (sh.k == 0 || sh.k > 16) return no("top-k must be 1-16");
++  if (sh.E == 0 || sh.E > 512) return no("1-512 experts");
++  struct {
++    const char* n;
++    const Proj* p;
++    uint32_t in, out;
++  } const all[3] = {{"gate", &x.g, sh.D, sh.I}, {"up", &x.u, sh.D, sh.I}, {"down", &x.d, sh.I, sh.D}};
++  for (const auto& a : all) {
++    const Proj& p = *a.p;
++    if (p.info.size < size_t(sh.E) * 4 || p.scale.size < size_t(sh.E) * a.out * 2 || p.sig_in.size < size_t(a.in) * 2 ||
++        p.sig_out.size < size_t(a.out) * 2)
++      return no(std::string(a.n) + ": tensors smaller than the experts' shapes need");
++    const size_t words = p.codes.size / 4, chunks = size_t(a.out) * a.in / 32;
++    for (uint32_t e = 0; e < sh.E; ++e) {
++      const uint32_t v = p.info.as<uint32_t>()[e], k = v >> 28;
++      if (k < 2 || k > 5) return no(std::string(a.n) + ": a rate of " + std::to_string(k) + " bits a weight (2-5)");
++      if ((v & kOffMask) + chunks * k > words) return no(std::string(a.n) + ": codes past the end of their tensor");
++    }
++  }
++  if (memcmp(x.g.sig_in.ptr(), x.u.sig_in.ptr(), size_t(sh.D) * 2)) return no("gate and up with different input signs");
++  return true;
++}
++
++std::vector<std::string> kernel_names() {
++  std::vector<std::string> v = {"lbnl_mm32", "lbnl_mm64"};
++  for (uint32_t D : {2560u, 2048u})
++    for (const char* fn : {"lbnl_in_f", "lbnl_in_h", "lbnl_mid_f", "lbnl_mid_h", "lbnl_fin", "lbnl_gu", "lbnl_dn"})
++      v.push_back(kernel(fn, D));
++  return v;
++}
++
++void enc_prepare(Encoder& e, const Buffer& codes, const Buffer& info, uint32_t n, uint32_t chunks) {
++  e.use(Gpu::get().pipeline("lbnl_repack"));
++  e.buf(0, codes); e.buf(1, info);
++  e.dispatch(chunks / 256, n, 1, 256);
++}
++
++static void enc_in(Encoder& e, const char* fn, const Buffer& x, const Buffer& sig, const Buffer& out, const Params& p) {
++  e.use(Gpu::get().pipeline(kernel(fn, p.D)));
++  e.buf(0, x); e.buf(1, sig); e.buf(2, out);
++  e.val(3, p);
++  e.tgmem(0, size_t(p.D) * 4);
++  e.dispatch(p.rows, 1, 1, 32 * blocks(p.D));
++}
++
++static void enc_mid(Encoder& e, const char* fn, const Experts& x, const Buffer& hg, const Buffer& hu, const Buffer& md,
++                    const Params& p) {
++  e.use(Gpu::get().pipeline(kernel(fn, p.D)));
++  e.buf(0, hg); e.buf(1, hu); e.buf(2, x.g.sig_out); e.buf(3, x.u.sig_out); e.buf(4, x.d.sig_in); e.buf(5, md);
++  e.val(6, p);
++  e.tgmem(0, size_t(p.I) * 8);
++  e.dispatch(p.rows, 1, 1, 8 * blocks(p.D));
++}
++
++static void bind(Encoder& e, const Proj& a, const Proj& b) {
++  e.buf(0, a.codes); e.buf(1, a.info); e.buf(2, a.scale);
++  e.buf(3, b.codes); e.buf(4, b.info); e.buf(5, b.scale);
++}
++
++void enc_rows(Encoder& e, const Experts& x, const Shape& sh, int R, const Buffer& xn, const Buffer& idx,
++              const Buffer& wts, const Buffer& ys, const Buffer& xr, const Buffer& hg, const Buffer& hu,
++              const Buffer& yd, const Buffer& y, const std::function<void(int)>& before) {
++  if (R < 1 || R > 8) fatal("lbnl::enc_rows: %d rows", R);
++  const uint32_t S = uint32_t(R) * sh.k;
++  const Params pr{sh.D, sh.I, sh.k, uint32_t(R)}, ps{sh.D, sh.I, sh.k, S};
++  Gpu& g = Gpu::get();
++  const bool group = before && e.grouped();
++  if (group) e.group_begin();
++  if (before) before(0);
++  enc_in(e, "lbnl_in_f", xn, x.g.sig_in, xr, pr);
++  if (group) e.group_end();
++  if (before) before(1);  // (its own groups; the last one stays open for gate / up)
++  e.use(g.pipeline(kernel("lbnl_gu", sh.D)));
++  bind(e, x.g, x.u);
++  e.buf(6, xr); e.buf(7, idx); e.buf(8, hg); e.buf(9, hu);
++  e.val(10, ps);
++  e.dispatch((sh.I + 63) / 64, S, 2, 256);
++  if (group) e.group_end();
++  enc_mid(e, "lbnl_mid_f", x, hg, hu, hu, ps);  // (a row's inputs are read before it is written)
++  e.use(g.pipeline(kernel("lbnl_dn", sh.D)));
++  bind(e, x.d, x.d);
++  e.buf(6, hu); e.buf(7, idx); e.buf(8, yd); e.buf(9, yd);
++  e.val(10, ps);
++  e.dispatch((sh.D + 127) / 128, S, 1, 256);
++  enc_finish(e, x, sh, uint32_t(R), yd, wts, ys, y);
++}
++
++void enc_prefill(Encoder& e, const Experts& x, const Shape& sh, uint32_t T, int bm, uint32_t max_tiles,
++                 const Buffer& xh, const Buffer& tiles, const Buffer& ntiles, const Buffer& xrows, const Buffer& yrows,
++                 const Buffer& xr, const Buffer& hg, const Buffer& hu, const Buffer& md, const Buffer& yd) {
++  const Params pt{sh.D, sh.I, sh.k, T}, pp{sh.D, sh.I, sh.k, T * sh.k};
++  Gpu& g = Gpu::get();
++  const Pipeline mm = g.pipeline(bm == 64 ? "lbnl_mm64" : "lbnl_mm32");
++  enc_in(e, "lbnl_in_h", xh, x.g.sig_in, xr, pt);
++  auto gemm = [&](const Proj& a, const Proj& b, const Buffer& in, const MmParams& p, const Buffer& ya, const Buffer& yb,
++                  uint32_t two) {
++    e.use(mm);
++    bind(e, a, b);
++    e.buf(6, in); e.buf(7, tiles); e.buf(8, ntiles); e.buf(9, xrows); e.buf(10, yrows); e.buf(11, ya); e.buf(12, yb);
++    e.val(13, p);
++    e.dispatch(p.out / 64, max_tiles, two, 128);
++  };
++  gemm(x.g, x.u, xr, MmParams{sh.D, sh.I, 1, 0}, hg, hu, 2);
++  enc_mid(e, "lbnl_mid_h", x, hg, hu, md, pp);
++  gemm(x.d, x.d, md, MmParams{sh.I, sh.D, 0, 1}, yd, yd, 1);
++}
++
++void enc_finish(Encoder& e, const Experts& x, const Shape& sh, uint32_t T, const Buffer& yd, const Buffer& wts,
++                const Buffer& ys, const Buffer& y) {
++  const Params p{sh.D, sh.I, sh.k, T};
++  e.use(Gpu::get().pipeline(kernel("lbnl_fin", sh.D)));
++  e.buf(0, yd); e.buf(1, x.d.sig_out); e.buf(2, wts); e.buf(3, ys); e.buf(4, y);
++  e.val(5, p);
++  e.tgmem(0, size_t(sh.D) * 4);
++  e.dispatch(T, 1, 1, 32 * blocks(sh.D));
++}
++
++// ---- CPU reference: Snug's trellis.decode_ref and hadamard.hadamard_matrix ----
++
++static float code(uint32_t c) {
++  c = (c & 0x8FFF8FFFu) ^ 0x3B603B60u;
++  _Float16 h[2];
++  memcpy(h, &c, 4);
++  return float(h[0]) + float(h[1]);
++}
++
++void decode_tile(const uint32_t* codes, size_t stride, uint32_t k, float* w) {
++  const uint32_t V = k <= 2 ? 2 : 1, KS = k * V, spc = 32 / V, TS = 4 * spc;
++  auto sym = [&](uint32_t t) {
++    const uint32_t* r = codes + size_t(t / spc) * stride;
++    uint32_t v = 0;
++    for (uint32_t b = 0; b < KS; ++b) {
++      const uint32_t at = (t % spc) * KS + b;
++      v |= ((r[at / 32] >> (at % 32)) & 1u) << b;
++    }
++    return v;
++  };
++  uint32_t st = 0;
++  for (uint32_t t = TS - (16 + KS - 1) / KS; t < TS; ++t) st = ((st << KS) | sym(t)) & 0xFFFFu;
++  for (uint32_t t = 0; t < TS; ++t) {
++    st = ((st << KS) | sym(t)) & 0xFFFFu;
++    const uint32_t c = st * 89226354u + 64248484u;
++    w[t * V] = code(c);
++    if (V == 2) w[t * V + 1] = code(c * 89226354u + 64248484u);
++  }
++}
++
++void hadamard(std::vector<double>& v, bool transpose) {
++  // H20: Paley's first construction over GF(19)
++  int chi[19];
++  for (int a = 0; a < 19; ++a) chi[a] = a ? -1 : 0;
++  for (int a = 1; a < 19; ++a) chi[a * a % 19] = 1;
++  double H[20][20];
++  for (int a = 0; a < 20; ++a)
++    for (int b = 0; b < 20; ++b)
++      H[a][b] = (a == b) + (a == 0 ? double(b > 0) : b == 0 ? -1.0 : double(chi[(b - a + 19) % 19]));
++  const size_t n = v.size();
++  const bool paley = n % 20 == 0;  // (else a power of two: Sylvester alone)
++  const size_t Q = paley ? n / 20 : n;
++  for (size_t h = 1; h < Q; h <<= 1)
++    for (size_t i = 0; i < n; ++i)
++      if (!((i % Q) & h)) {
++        const double a = v[i], b = v[i + h];
++        v[i] = a + b, v[i + h] = a - b;
++      }
++  std::vector<double> o(n, 0.0);
++  if (!paley) o = v;
++  else
++    for (size_t a = 0; a < 20; ++a)
++    for (size_t c = 0; c < 20; ++c)
++      for (size_t q = 0; q < Q; ++q) o[a * Q + q] += (transpose ? H[c][a] : H[a][c]) * v[c * Q + q];
++  const double s = 1.0 / std::sqrt(double(n));
++  for (size_t i = 0; i < n; ++i) v[i] = o[i] * s;
++}
++
++}  // namespace ni::lbnl
+diff --git a/src/model/moe_lbnl.h b/src/model/moe_lbnl.h
+new file mode 100644
+index 0000000..aee36be
+--- /dev/null
++++ b/src/model/moe_lbnl.h
+@@ -0,0 +1,67 @@
++// Routed experts in LittleBit-NL, the trellis format of Snug's builds (src/kernels/lbnlmoe.metal): the expert half of
++// the MoE of Qwen3.8-Flash-Next (hidden 2560, width 640) and Qwen4-35B-A3B (2048, 512) for decode / verify (R <= 8 rows) and prefill (moe_bucket3's sorted tiles). The router, the
++// top-k, the bucketing and the shared expert stay with the callers, as for EXL3 (src/model/moe_exl3.h).
++//
++// A projection [out, in] of a layer's E experts, as Snug stores it (its layer_NNN.safetensors, read as they are):
++//   codes     uint32, expert e's at word code_off[e]: [out][in / 32][kbits[e]], kbits 2..5 (each expert its own)
++//   scale     f16 [E, out]
++//   sig_in    f16 [in] and sig_out f16 [out], +-1, the layer's
++// y = sig_out * H^T (scale * C (H (sig_in * x))), C the trellis' weights, H the orthonormal Hadamard matrix H20 x 2^p or 2^p.
++// gate and up share sig_in. The files also carry the shared expert as the last one, E: not read (the packs hold it affine).
++// prepare() rewrites the codes once, in place, in the bit order the kernels read (lbnl_repack).
++#pragma once
++#include "metal/gpu.h"
++
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace ni::lbnl {
++
++struct Proj {
++  Buffer codes, info, scale, sig_in, sig_out;  // info: uint32 [E], code_off | kbits << 28
++};
++
++struct Experts {
++  Proj g, u, d;
++};
++
++struct Shape {
++  uint32_t D = 0, I = 0, k = 0, E = 0;
++};
++
++// Whether the kernels take these shapes, rates and buffers (why: the first reason they don't)
++bool shapes_ok(const Shape& sh, const Experts& x, std::string* why = nullptr);
++
++std::vector<std::string> kernel_names();
++
++// The codes of a projection's n experts (info) rewritten for the kernels: once after the load, before any other use
++void enc_prepare(Encoder& e, const Buffer& codes, const Buffer& info, uint32_t n, uint32_t chunks);
++
++// Decode / verify, R <= 8 rows: x (fp32 [R, D]), the routing idx [R, k] and wts [R, k + 1] (wts[r, k]: the shared
++// expert's weight), ys the shared expert's output (fp32 [R, D]); y [R, D] += the routed sum and wts[r, k] ys. Scratch:
++// xr (fp32, R D), hg, hu (fp32, R k I), yd (fp32, R k D). before(i), when given, encodes the caller's own dispatches
++// beside this pass's i-th one, in its group on a grouped encoder: 0 the input transform (needs xn alone), 1 gate / up
++// (needs idx); wts and ys are read by the last dispatch alone.
++void enc_rows(Encoder& e, const Experts& x, const Shape& sh, int R, const Buffer& xn, const Buffer& idx,
++              const Buffer& wts, const Buffer& ys, const Buffer& xr, const Buffer& hg, const Buffer& hu,
++              const Buffer& yd, const Buffer& y, const std::function<void(int)>& before = {});
++
++// Prefill of T rows on moe_bucket3's tiles of bm rows (32 or 64) with no shared rows: xh (half [T, D]) through the
++// experts into yd (fp32 [T k, D], by pair, before the output transform). Scratch: xr (half [T, D]), hg, hu (fp32,
++// T k I), md (half, T k I).
++void enc_prefill(Encoder& e, const Experts& x, const Shape& sh, uint32_t T, int bm, uint32_t max_tiles,
++                 const Buffer& xh, const Buffer& tiles, const Buffer& ntiles, const Buffer& xrows, const Buffer& yrows,
++                 const Buffer& xr, const Buffer& hg, const Buffer& hu, const Buffer& md, const Buffer& yd);
++// ... and the tokens' sums: y [T, D] += the routed sum and wts[t, k] ys[t]
++void enc_finish(Encoder& e, const Experts& x, const Shape& sh, uint32_t T, const Buffer& yd, const Buffer& wts,
++                const Buffer& ys, const Buffer& y);
++
++// ---- CPU reference (tools/lbnl_check.cpp) ----
++// The weights of one 4-row x 32-input tile in Snug's bit order: row r's k words at codes + r * stride; w [4][32]
++void decode_tile(const uint32_t* codes, size_t stride, uint32_t k, float* w);
++// v (n = 20 * 2^p or 2^p values) = H v, or H^T v
++void hadamard(std::vector<double>& v, bool transpose);
++
++}  // namespace ni::lbnl
+diff --git a/src/model/ngram.cpp b/src/model/ngram.cpp
+index 2c3676a..b6e8f96 100644
+--- a/src/model/ngram.cpp
++++ b/src/model/ngram.cpp
+@@ -254,6 +254,36 @@ void NgramTable::open_gguf(const std::string& file, const std::string& name, int
+   rows_ = int64_t(rows);
+ }
+ 
++void NgramTable::open_snug6(const std::string& file, int dim) {
++  if (dim <= 0 || dim % 32) fatal("n-gram table: rows of %d values", dim);
++  const auto [base, size] = map_file(file);
++  // .npy: magic, version, the header's length (2 or 4 bytes), a Python dict literal of the dtype, order and shape
++  if (size < 12 || memcmp(base, "\x93NUMPY", 6)) fatal("n-gram table: %s is not a .npy file", file.c_str());
++  const bool v1 = base[6] == 1;
++  const size_t at = v1 ? 10 : 12;
++  const size_t hl = v1 ? size_t(base[8]) | size_t(base[9]) << 8
++                       : size_t(base[8]) | size_t(base[9]) << 8 | size_t(base[10]) << 16 | size_t(base[11]) << 24;
++  if (hl > size - at) fatal("n-gram table: %s ends inside its header", file.c_str());
++  const std::string h(reinterpret_cast<const char*>(base + at), hl);
++  const size_t s = h.find("'shape': (");
++  long long rows = 0, cols = 0;
++  if (s == std::string::npos || sscanf(h.c_str() + s + 10, "%lld, %lld)", &rows, &cols) != 2 ||
++      (h.find("'|u1'") == std::string::npos && h.find("'uint8'") == std::string::npos) ||
++      h.find("'fortran_order': False") == std::string::npos)
++    fatal("n-gram table: %s is not a uint8 [rows, bytes] array", file.c_str());
++  fmt_ = Fmt::Snug6;
++  dim_ = dim, bits_ = 6, gs_ = 32;
++  row_bytes_ = size_t(dim / 32 * 2 + dim / 4 * 3);
++  group_row_bytes_ = 0;
++  if (rows <= 0 || size_t(cols) != row_bytes_ || uint64_t(rows) > (size - at - hl) / row_bytes_)
++    fatal("n-gram table: %s has rows of %lld bytes, expected %lld x %zu", file.c_str(), cols, rows, row_bytes_);
++  Map m;
++  m.w = base + at + hl;
++  m.rows = rows;
++  parts_ = {m};
++  rows_ = rows;
++}
++
+ bool NgramTable::has_tensor(const std::string& file, const std::string& name) {
+   const int fd = ::open(file.c_str(), O_RDONLY);
+   if (fd < 0) return false;
+@@ -272,6 +302,7 @@ std::string NgramTable::describe() const {
+   snprintf(b, sizeof b, "%lld x %d, %s, %.1f GB mapped", (long long)rows_, dim_,
+            fmt_ == Fmt::BF16     ? "bf16"
+            : fmt_ == Fmt::F8E4M3 ? "fp8 e4m3"
++           : fmt_ == Fmt::Snug6  ? "Snug 6-bit"
+            : fmt_ == Fmt::Gguf   ? ("GGUF " + gguf::type_name(gtype_)).c_str()
+                                  : (std::to_string(bits_) + "-bit group " + std::to_string(gs_)).c_str(),
+            mapped_ / 1e9);
+@@ -355,6 +386,19 @@ void NgramTable::row(int64_t r, float* out) const {
+       }
+       break;
+     }
++    case Fmt::Snug6: {
++      const uint8_t* q = w + dim_ / 32 * 2;
++      for (int g = 0; g < dim_ / 32; ++g) {
++        _Float16 f;
++        memcpy(&f, w + g * 2, 2);
++        const float sc = float(f);
++        for (int i = 0; i < 32; i += 4, q += 3) {
++          const uint32_t v = uint32_t(q[0]) | uint32_t(q[1]) << 8 | uint32_t(q[2]) << 16;
++          for (int j = 0; j < 4; ++j) out[g * 32 + i + j] = float(int((v >> (6 * j)) & 63u) - 32) * sc;
++        }
++      }
++      break;
++    }
+     case Fmt::Gguf:
+       gguf::dequantize(gtype_, w, out, size_t(dim_));
+       break;
+diff --git a/src/model/ngram.h b/src/model/ngram.h
+index f3a5442..0d8944f 100644
+--- a/src/model/ngram.h
++++ b/src/model/ngram.h
+@@ -30,7 +30,7 @@ struct NgramHash {
+ // read through mmap. Rows decode to fp32.
+ class NgramTable {
+  public:
+-  enum class Fmt { BF16, F8E4M3, Affine, Gguf };
++  enum class Fmt { BF16, F8E4M3, Affine, Gguf, Snug6 };
+   struct Part {
+     std::string file;         // safetensors file
+     std::string w, s, b;      // tensor names: codes (or bf16 / fp8 values), scales, biases (Affine)
+@@ -42,6 +42,9 @@ class NgramTable {
+   // fmt Gguf: one tensor of a GGUF file, ne = {dim, rows}, in a block type gguf::dequantize reads whose blocks tile a
+   // row (ISTA-DASLab's Flash-Next GGUFs: per_layer_token_embd.weight in IQ4_NL), read in place as llama.cpp decodes it
+   void open_gguf(const std::string& file, const std::string& name, int dim);
++  // fmt Snug6: Snug's table (ngram_q6.npy), uint8 [rows, dim / 32 * 2 + dim * 6 / 8]: a row is an fp16 scale per 32
++  // values, then 6-bit codes c, value (c - 32) * scale
++  void open_snug6(const std::string& file, int dim);
+   // whether a safetensors file's header lists the tensor
+   static bool has_tensor(const std::string& file, const std::string& name);
+   bool ok() const { return !parts_.empty(); }
+diff --git a/src/model/qwen35.cpp b/src/model/qwen35.cpp
+index 2a44751..db0c9fb 100644
+--- a/src/model/qwen35.cpp
++++ b/src/model/qwen35.cpp
+@@ -150,6 +150,7 @@ std::string QLinear::fmt() const {
+   if (iq) return gguf::iq_suffix(iq);
+   if (q20) return "q20";
+   if (exl3) return "exl3";
++  if (lbnl) return "lbnl";
+   return bits == 16 ? std::string("f16") : "f" + std::to_string(bits) + "g" + std::to_string(gs);
+ }
+ std::string QLinear::name() const {
+@@ -158,6 +159,13 @@ std::string QLinear::name() const {
+     snprintf(k, sizeof k, "%g", xn / 16.0);
+     return std::string("EXL3 ") + k + "-bit";
+   }
++  if (lbnl) {  // the experts' mean rate
++    double t = 0;
++    for (size_t e = 0; e < b->buf.size / 4; ++e) t += b->buf.as<uint32_t>()[e] >> 28;
++    char k[32];
++    snprintf(k, sizeof k, "LittleBit-NL %.2f-bit", t / double(b->buf.size / 4));
++    return k;
++  }
+   return iq ? gguf::type_name(iq) : q20 ? std::string("Q2_0") : format_name(bits, gs);
+ }
+ size_t QLinear::row_bytes() const {
+@@ -576,6 +584,8 @@ void Qwen35::prewarm_pipelines() {
+       if (L.mg && L.mg.q8()) names.insert("mlp_gate_up_f8g64");
+       if (L.eg.exl3) {  // EXL3 routed experts (src/model/moe_exl3.cpp)
+         for (const std::string& n : exl3::kernel_names()) names.insert(n);
++      } else if (L.eg.lbnl) {  // LittleBit-NL routed experts (src/model/moe_lbnl.cpp)
++        for (const std::string& n : lbnl::kernel_names()) names.insert(n);
+       } else if (L.eg.q20) {  // Q2_0 routed experts (src/model/moe_q20.cpp)
+         for (const std::string& n : q20::kernel_names(q20_arena())) names.insert(n);
+         // qtm-q20: the bm-64 tensor_ops prefill tiles (enc_moe_prefill_fused's gate; the qrm prefill names above
+@@ -600,7 +610,7 @@ void Qwen35::prewarm_pipelines() {
+         names.insert("qmmsf_moe_gu_" + L.eg.fmt());
+         names.insert("qmmsf_moe_dn_" + L.eg.fmt());
+       }
+-      if (L.eg && !L.eg.exl3 && !moe_rows_kernel(true, L.eg, L.sg).empty() && !(L.eg.q4() && L.sg.q4())) {
++      if (L.eg && !L.eg.trellis() && !moe_rows_kernel(true, L.eg, L.sg).empty() && !(L.eg.q4() && L.sg.q4())) {
+         names.insert(moe_rows_kernel(true, L.eg, L.sg));
+         names.insert(moe_rows_kernel(false, L.ed, L.sd, moe_wide()));
+         names.insert("moe8g_gu_" + L.eg.fmt() + "_" + L.sg.fmt());  // when instantiated (else not created)
+@@ -969,6 +979,47 @@ exl3::Shape Qwen35::exl3_shape() const {
+                      expert_quant_.value("window", 16u)};
+ }
+ 
++QLinear Qwen35::lbnl_lin(const std::string& full, uint32_t N, uint32_t K) {
++  QLinear L;
++  auto need = [&](const char* n, DType d) {
++    const Tensor* t = ws_.find(full + "." + n);
++    if (!t) fatal("missing %s.%s", full.c_str(), n);
++    if (t->dtype != d) fatal("%s.%s: not the type LittleBit-NL stores", full.c_str(), n);
++    return t;
++  };
++  const Tensor *off = need("code_off", DType::U32), *kb = need("kbits", DType::U32);
++  const uint32_t E = uint32_t(cfg_.experts);
++  L.w = need("codes", DType::U32), L.s = need("scale", DType::F16);
++  L.si = need("sig_in", DType::F16), L.so = need("sig_out", DType::F16);
++  // (one entry past the routed experts: the shared one, which the pack holds affine)
++  if (off->numel() < E || kb->numel() < E || L.s->shape.size() != 2 || L.s->shape[0] < E || L.s->shape[1] != N ||
++      L.si->numel() != K || L.so->numel() != N)
++    fatal("%s: LittleBit-NL tensors of other shapes than %u experts of [%u, %u]", full.c_str(), E, N, K);
++  Buffer info = Gpu::get().alloc(size_t(E) * 4, "lbnl_info", /*tracked=*/false);
++  for (uint32_t e = 0; e < E; ++e) {
++    const uint32_t o = off->buf.as<uint32_t>()[e], k = kb->buf.as<uint32_t>()[e];
++    if (o >> 28 || k < 2 || k > 5) fatal("%s: expert %u at word %u with %u bits a weight", full.c_str(), e, o, k);
++    info.as<uint32_t>()[e] = o | k << 28;
++  }
++  owned_bufs_.push_back(info);
++  owned_.push_back(Tensor{info.view(0, size_t(E) * 4), DType::U32, {int64_t(E)}});
++  L.b = &owned_.back();
++  L.lbnl = true;
++  L.bits = 3;
++  L.gs = 32;
++  L.N = N, L.K = K;
++  return L;
++}
++
++lbnl::Experts Qwen35::lbnl_experts(const Layer& L) const {
++  auto proj = [](const QLinear& q) { return lbnl::Proj{q.w->buf, q.b->buf, q.s->buf, q.si->buf, q.so->buf}; };
++  return lbnl::Experts{proj(L.eg), proj(L.eu), proj(L.ed)};
++}
++
++lbnl::Shape Qwen35::lbnl_shape() const {
++  return lbnl::Shape{uint32_t(cfg_.hidden), uint32_t(cfg_.moe_I), uint32_t(cfg_.top_k), uint32_t(cfg_.experts)};
++}
++
+ q20::Shared Qwen35::q20_shared(const Layer& L) const {
+   return q20::Shared{L.sg.w->buf, L.sg.s->buf, L.sg.b->buf, L.su.w->buf, L.su.s->buf,
+                      L.su.b->buf, L.sd.w->buf, L.sd.s->buf, L.sd.b->buf};
+@@ -2095,7 +2146,7 @@ void Qwen35::test_transforms() {
+     for (QLinear* q : {&L.q, &L.k, &L.v, &L.o}) apply(*q, "attn", i);
+     for (QLinear* q : {&L.router, &L.shared_gate}) apply(*q, "router", i);
+     for (QLinear* q : {&L.eg, &L.eu, &L.ed})
+-      if (!q->iq && !q->exl3) apply(*q, "experts", i);
++      if (!q->iq && !q->trellis()) apply(*q, "experts", i);
+     for (QLinear* q : {&L.sg, &L.su, &L.sd}) apply(*q, "shared", i);
+     for (QLinear* q : {&L.mg, &L.mu, &L.md}) apply(*q, "mlp", i);
+   }
+@@ -2165,6 +2216,12 @@ void Qwen35::check_formats() const {
+       if (!exl3::shapes_ok(exl3_shape(), exl3_experts(L), &why)) fatal("%s: EXL3 experts: %s", what, why.c_str());
+       return;
+     }
++    if (L.eg.lbnl || L.eu.lbnl || L.ed.lbnl) {  // LittleBit-NL (src/model/moe_lbnl.h)
++      if (!(L.eg.lbnl && L.eu.lbnl && L.ed.lbnl)) fatal("%s: experts' gate/up/down differ in format", what);
++      std::string why;
++      if (!lbnl::shapes_ok(lbnl_shape(), lbnl_experts(L), &why)) fatal("%s: LittleBit-NL experts: %s", what, why.c_str());
++      return;
++    }
+     if (L.eg.q20 || L.eu.q20 || L.ed.q20) {  // Q2_0 (src/model/moe_q20.h)
+       if (!(L.eg.q20 && L.eu.q20 && L.ed.q20)) fatal("%s: experts' gate/up/down differ in format", what);
+       if (!(L.sg.q4() && L.su.q4() && L.sd.q4())) fatal("%s: Q2_0 experts need a 4-bit group-64 shared expert", what);
+@@ -3216,7 +3273,7 @@ ffn_share::Qmtf Qwen35::qmtf_formats() {
+   return {qmtf_on(3, 64), qmtf_on(8, 64) && qmm8_on(), qmtf_on(4, 32), qmtf_on(5, 64)};
+ }
+ ffn_share::Fmt Qwen35::ffn_fmt(const QLinear& q) {
+-  return q.iq || q.q20 || q.exl3 ? ffn_share::Fmt{} : ffn_share::Fmt{q.bits, q.gs};
++  return q.iq || q.q20 || q.trellis() ? ffn_share::Fmt{} : ffn_share::Fmt{q.bits, q.gs};
+ }
+ ffn_share::Path Qwen35::ffn_gpu_part(const Layer& L) {
+   return ffn_share::gpu_part(ffn_fmt(L.mg), ffn_fmt(L.mu), ffn_fmt(L.md), qmtf_formats());
+@@ -3386,6 +3443,18 @@ void Qwen35::enc_qmm_moe(Encoder& e, const QLinear& L, const Buffer& xh, const B
+   e.dispatch((L.N + 63) / 64, max_tiles, 1, 128);
+ }
+ 
++void Qwen35::enc_shared_prefill(Encoder& e, const Layer& L, int T) {
++  if (!enc_qmm_gu(e, L.sg, L.su, xh_, hh_, T)) {
++    enc_qmm(e, L.sg, xh_, sgb_, T, false);
++    enc_qmm(e, L.su, xh_, sub_, T, false);
++    const uint32_t ns = uint32_t(T * cfg_.shared_I);
++    e.use(pipe("swiglu_half"));
++    e.buf(0, sgb_); e.buf(1, sub_); e.buf(2, hh_); e.val(3, ns);
++    e.dispatch((ns + 255) / 256, 1, 1, 256);
++  }
++  enc_qmm(e, L.sd, hh_, ys_, T, false);
++}
++
+ // MoE prefill with EXL3 routed experts (src/model/moe_exl3.h): router and top-k, moe_bucket3's 32-row tiles, the
+ // experts' gate / up, SwiGLU and down with their Hadamard transforms (exl3::enc_prefill: yd_ by pair, finished), the
+ // shared expert on the dense path, then moe_combine (or the next hc_pre's fold, NI_HC_PRECOMB)
+@@ -3403,15 +3472,7 @@ void Qwen35::enc_moe_prefill_exl3(Encoder& e, const Layer& L, int T, const Buffe
+   const uint32_t max_tiles = uint32_t((P + bm - 1) / bm + E);
+   exl3::enc_prefill(e, exl3_experts(L), exl3_shape(), uint32_t(P), max_tiles, xh_, tiles_, ntiles_, stok_, spair_,
+                     ridx_, hg_, hu_, hhalf_, yd_);
+-  if (!enc_qmm_gu(e, L.sg, L.su, xh_, hh_, T)) {
+-    enc_qmm(e, L.sg, xh_, sgb_, T, false);
+-    enc_qmm(e, L.su, xh_, sub_, T, false);
+-    const uint32_t ns = uint32_t(T * cfg_.shared_I);
+-    e.use(pipe("swiglu_half"));
+-    e.buf(0, sgb_); e.buf(1, sub_); e.buf(2, hh_); e.val(3, ns);
+-    e.dispatch((ns + 255) / 256, 1, 1, 256);
+-  }
+-  enc_qmm(e, L.sd, hh_, ys_, T, false);
++  enc_shared_prefill(e, L, T);
+   if (precomb_arm_) {  // NI_HC_PRECOMB: the next hc_pre_comb computes this sum
+     comb_pending_ = {yd_, ys_, uint32_t(D), uint32_t(k), true};
+     return;
+@@ -3424,7 +3485,34 @@ void Qwen35::enc_moe_prefill_exl3(Encoder& e, const Layer& L, int T, const Buffe
+   e.dispatch((D / 4 + 63) / 64, T, 1, 64);
+ }
+ 
++// MoE prefill with LittleBit-NL routed experts (src/model/moe_lbnl.h): as with EXL3, the experts' outputs by pair in the
++// transformed domain (yd_), summed and transformed once a token with the shared expert's (lbnl::enc_finish). ys_ holds
++// the tokens' transformed inputs until the shared expert writes it.
++void Qwen35::enc_moe_prefill_lbnl(Encoder& e, const Layer& L, int T, const Buffer& xbuf, bool xh_ready) {
++  const int D = cfg_.hidden, k = cfg_.top_k, P = T * k, E = cfg_.experts;
++  static const int bm = env_int("NI_LBNL_BM", 32) == 64 ? 64 : 32;  // the same values either way; 32 is faster on M1 Max
++  if (!xh_ready) enc_rows_half(e, xbuf, L.post_norm, xh_, T, D);
++  enc_proj(e, {{&L.router, rlog_, false}, {&L.shared_gate, slog_, false}}, xh_, T);
++  enc_topk_rows(e, uint32_t(E), uint32_t(k), cfg_.norm_topk, T);
++  kp::Bucket2 bp{uint32_t(P), uint32_t(k), uint32_t(E), uint32_t(bm), 0u};
++  e.use(pipe(moe_bucket_name()));
++  e.buf(0, ridx_); e.buf(1, spair_); e.buf(2, stok_); e.buf(3, tiles_); e.buf(4, ntiles_);
++  e.val(5, bp);
++  e.dispatch(1, 1, 1, 1024);
++  const uint32_t max_tiles = uint32_t((P + bm - 1) / bm + E);
++  const lbnl::Experts x = lbnl_experts(L);
++  lbnl::enc_prefill(e, x, lbnl_shape(), uint32_t(T), bm, max_tiles, xh_, tiles_, ntiles_, stok_, spair_, ys_, hg_, hu_,
++                    hhalf_, yd_);
++  enc_shared_prefill(e, L, T);
++  comb_pending_.active = false;  // (no NI_HC_PRECOMB: the sum is transformed before it meets the streams)
++  lbnl::enc_finish(e, x, lbnl_shape(), uint32_t(T), yd_, rwts_, ys_, xbuf);
++}
++
+ void Qwen35::enc_moe_prefill(Encoder& e, const Layer& L, int T, const Buffer& xbuf, bool xh_ready) {
++  if (L.eg.lbnl) {
++    enc_moe_prefill_lbnl(e, L, T, xbuf, xh_ready);
++    return;
++  }
+   if (L.eg.exl3) {
+     enc_moe_prefill_exl3(e, L, T, xbuf, xh_ready);
+     return;
+@@ -4024,7 +4112,7 @@ int Qwen35::gpu_wave_rows(int T) const {
+   static const bool on = gpu_wave_default(cfg_.hidden, cfg_.layers, cfg_.moe);
+   if (!on || !cfg_.moe || !cfg_.causal || T < 4096 || !Encoder::tapes_ok() || !grouped_prefill() || precomb_arm_) return 0;
+   for (const Layer& L : layers_)
+-    if (L.eg.exl3 || L.eg.iq || L.eg.q20 || L.eg.bits != 4) return 0;
++    if (L.eg.trellis() || L.eg.iq || L.eg.q20 || L.eg.bits != 4) return 0;
+   return (T / 2 + 63) / 64 * 64;
+ }
+ 
+diff --git a/src/model/qwen35.h b/src/model/qwen35.h
+index 8e47557..6f78fd7 100644
+--- a/src/model/qwen35.h
++++ b/src/model/qwen35.h
+@@ -8,6 +8,7 @@
+ #include "model/ffn_share.h"
+ #include "model/model.h"
+ #include "model/moe_exl3.h"
++#include "model/moe_lbnl.h"
+ #include "model/moe_q20.h"
+ #include "vision/embed.h"
+ 
+@@ -32,7 +33,9 @@ struct FfnLayer;
+ // weights [N, K] with no scales / biases (s and b then point at w, so buffer bindings stay valid; no kernel
+ // reads them). Routed experts may also be ggml's Q2_0 (q20; src/model/moe_q20.h): 2-bit codes in MLX's order with an
+ // fp16 d per 64 inputs in s and no biases (b points at s), weight = (code - 1) d. Or EXL3 trellises (exl3;
+-// src/model/moe_exl3.h): w the stacked trellis uint16 [E, K/16, N/16, xn], s suh f16 [E, K], b svh f16 [E, N].
++// src/model/moe_exl3.h): w the stacked trellis uint16 [E, K/16, N/16, xn], s suh f16 [E, K], b svh f16 [E, N]. Or
++// LittleBit-NL trellises (lbnl; src/model/moe_lbnl.h): w the experts' codes uint32, s the scales f16 [E, N], b the
++// experts' word offsets and rates uint32 [E], si and so the layer's signs f16 [K] and [N].
+ struct QLinear {
+   const Tensor* w = nullptr;
+   const Tensor* s = nullptr;
+@@ -42,6 +45,8 @@ struct QLinear {
+   bool q20 = false;   // Q2_0 (bits 2, gs 64): routed experts of Qwen3.8-Flash-Next only
+   bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, the EXL3 packs): xn halfwords a 16 x 16 tile
+   uint32_t xn = 0;
++  bool lbnl = false;  // LittleBit-NL trellis (the same experts in Snug's builds): 2-5 bits a weight, each expert its own
++  const Tensor *si = nullptr, *so = nullptr;
+   bool mtp = false;   // part of the MTP head (8-bit prefill GEMM on qmr8 since it was introduced)
+   bool gate = false;  // the trunk's MoE router / shared-expert gate: their 8-bit prefill GEMMs keep the old kernels
+   // Routed experts of a GGUF import kept in llama.cpp's blocks (src/kernels/wfmt_iq.metal): their GGUF type
+@@ -51,13 +56,14 @@ struct QLinear {
+   uint32_t iq_x1 = 0, iq_x2 = 0, iq_x3 = 0, iq_d = 0;
+   explicit operator bool() const { return w != nullptr; }
+   bool dense() const { return bits == 16 && !iq; }
++  bool trellis() const { return exl3 || lbnl; }
+   bool q4() const { return bits == 4 && gs == 64 && !iq; }  // the specialized 4-bit kernels
+   bool q8() const { return bits == 8 && gs == 64 && !iq; }  // the specialized 8-bit kernels
+   // kernel-name suffix of the format: "f16" (bf16), "f<bits>g<gs>", "q20", or iq1s / iq2xxs / iq2s / iq3xxs / iq3s
+   std::string fmt() const;
+   std::string name() const;  // "4-bit group 64", "bf16", "IQ2_XXS", "Q2_0", ...
+   bool same_format(const QLinear& o) const {
+-    return iq == o.iq && q20 == o.q20 && exl3 == o.exl3 && bits == o.bits && (bits == 16 || exl3 || gs == o.gs);
++    return iq == o.iq && q20 == o.q20 && exl3 == o.exl3 && lbnl == o.lbnl && (lbnl || bits == o.bits) && (bits == 16 || exl3 || lbnl || gs == o.gs);
+   }
+   size_t row_bytes() const;  // weight bytes per row (IQ: the blocks', d included)
+   size_t group_row_bytes() const { return bits == 16 || iq ? 0 : size_t(K / gs) * 2; }  // scales (or biases) per row
+@@ -575,6 +581,14 @@ class Qwen35 : public Model {
+   // A layer's EXL3 routed experts and the MoE's shapes for their kernels (src/model/moe_exl3.h)
+   exl3::Experts exl3_experts(const Layer& L) const;
+   exl3::Shape exl3_shape() const;
++  // ... and its LittleBit-NL ones (src/model/moe_lbnl.h)
++  lbnl::Experts lbnl_experts(const Layer& L) const;
++  lbnl::Shape lbnl_shape() const;
++  // `full` (Snug's name of a layer's routed gate / up / down) as a QLinear: shapes and dtypes checked
++  QLinear lbnl_lin(const std::string& full, uint32_t N, uint32_t K);
++  void enc_moe_prefill_lbnl(Encoder& e, const Layer& L, int T, const Buffer& xbuf, bool xh_ready);
++  // a trellis layer's shared expert: its output into ys_ from xh_
++  void enc_shared_prefill(Encoder& e, const Layer& L, int T);
+   // The MoE prefill of a layer with EXL3 experts (router, top-k, bucket, the experts, the shared expert, combine)
+   void enc_moe_prefill_exl3(Encoder& e, const Layer& L, int T, const Buffer& xbuf, bool xh_ready);
+   // A layer's Q2_0 routed experts as stacked planes, its 4-bit shared expert, the MoE's shapes (src/model/moe_q20.h)
+diff --git a/src/model/qwen4_config.h b/src/model/qwen4_config.h
+index 8f43696..1e4d819 100644
+--- a/src/model/qwen4_config.h
++++ b/src/model/qwen4_config.h
+@@ -24,7 +24,8 @@ int qwen4_ple_layer(const nlohmann::json& config);  // zero-based, or -1 when di
+ inline constexpr char kPleGguf[] = "ple.gguf";
+ inline constexpr char kPleShards[] = "ple.safetensors";
+ inline constexpr char kPleMerged[] = "ngram_table.bin";
+-inline constexpr const char* kPleTableOrder[] = {kPleGguf, kPleShards, kPleMerged};
++inline constexpr char kPleSnug[] = "ngram_q6.npy";
++inline constexpr const char* kPleTableOrder[] = {kPleGguf, kPleShards, kPleSnug, kPleMerged};
+ 
+ // What in a Qwen 4-family config the qwen4_exp path does not run, one line each; empty: it runs. A model_type not
+ // mapped to QwenLayout::qwen4exp in qwen4_config.cpp (e.g. outside qwen4_exp / qwen4_moe) is such a line, so a new
+diff --git a/src/model/qwen4_exp.cpp b/src/model/qwen4_exp.cpp
+index bc3b4cf..cb47b23 100644
+--- a/src/model/qwen4_exp.cpp
++++ b/src/model/qwen4_exp.cpp
+@@ -90,7 +90,9 @@ void parse4(const json& root, Qwen4ExpConfig& c) {
+ bool is_mtp(const std::string& n) { return n.rfind("mtp.", 0) == 0 || n.rfind("language_model.mtp.", 0) == 0; }
+ 
+ // a trunk layer's routed experts (the MTP head's, mtp.layers.*, stay with the head)
+-bool is_trunk_expert(const std::string& n) { return n.find(".mlp.switch_mlp.") != std::string::npos && !is_mtp(n); }
++bool is_trunk_expert(const std::string& n) {
++  return (n.find(".mlp.switch_mlp.") != std::string::npos && !is_mtp(n)) || is_littlebit_expert(n);
++}
+ 
+ // The trunk layer a tensor belongs to ("[language_model.]model.layers.<i>.*"), -1 for the rest (embedding, head,
+ // final mix, the MTP head's mtp.layers.*)
+@@ -407,9 +409,16 @@ void Qwen4Exp::load(const std::string& dir) {
+     L.router = qlin(m + "gate");
+     L.shared_gate = qlin(m + "shared_expert_gate");
+     L.router.gate = L.shared_gate.gate = true;
+-    L.eg = qlin(m + "switch_mlp.gate_proj", true, true);
+-    L.eu = qlin(m + "switch_mlp.up_proj", true, true);
+-    L.ed = qlin(m + "switch_mlp.down_proj", true, true);
++    if (const std::string x = "model.language_model." + p.substr(6) + "mlp.experts."; ws_.has(x + "gate.codes")) {
++      const uint32_t D = uint32_t(cfg_.hidden), I = uint32_t(cfg_.moe_I);  // Snug's layer file (src/model/moe_lbnl.h)
++      L.eg = lbnl_lin(x + "gate", I, D);
++      L.eu = lbnl_lin(x + "up", I, D);
++      L.ed = lbnl_lin(x + "down", D, I);
++    } else {
++      L.eg = qlin(m + "switch_mlp.gate_proj", true, true);
++      L.eu = qlin(m + "switch_mlp.up_proj", true, true);
++      L.ed = qlin(m + "switch_mlp.down_proj", true, true);
++    }
+     L.sg = qlin(m + "shared_expert.gate_proj");
+     L.su = qlin(m + "shared_expert.up_proj");
+     L.sd = qlin(m + "shared_expert.down_proj");
+@@ -452,6 +461,8 @@ void Qwen4Exp::load(const std::string& dir) {
+     const std::string file = dir + "/" + kPleShards, gfile = dir + "/" + kPleGguf, merged = dir + "/" + kPleMerged;
+     if (std::ifstream(gfile)) {
+       table_.open_gguf(gfile, "per_layer_token_embd.weight", cfg_.hidden / hash_.heads);
++    } else if (const std::string npy = dir + "/" + kPleSnug; !std::ifstream(file) && std::ifstream(npy)) {
++      table_.open_snug6(npy, cfg_.hidden / hash_.heads);
+     } else if (!std::ifstream(file) && std::ifstream(merged)) {
+       // the EXL3 packs: the table as one [rows, dim] tensor in a safetensors file of its own: affine (weight / scales /
+       // biases; mlx-serve's quantization of the released table) or bf16 (weight alone)
+@@ -476,6 +487,7 @@ void Qwen4Exp::load(const std::string& dir) {
+   }
+   test_transforms();  // NI_REQUANT / NI_DEQUANT (e.g. NI_REQUANT=6:gdn,shared,head: the all-dense-6-bit recipe's speed)
+   if (!no_mtp) load_mtp4(dir);
++  prepare_lbnl();
+   Gpu::get().make_resident(ws_.buffers());
+   Gpu::get().make_resident(owned_bufs_);
+   alloc_state();
+@@ -586,6 +598,22 @@ void Qwen4Exp::load_mtp4(const std::string& dir) {
+   logi("MTP head loaded in %.0f ms (drafts over %s)", now_ms() - t0, full_draft_ ? "the full vocabulary" : "ids < 32768 + specials");
+ }
+ 
++// LittleBit-NL experts in the kernels' bit order (lbnl::enc_prepare), once, in the buffers the files were read into
++void Qwen4Exp::prepare_lbnl() {
++  const double t0 = now_ms();
++  int n = 0;
++  auto e = Gpu::get().begin();
++  for (int i = lo_; i < hi_; ++i) {
++    const Layer& L = layers_[size_t(i)];
++    if (!L.eg.lbnl) continue;
++    for (const QLinear* q : {&L.eg, &L.eu, &L.ed})
++      lbnl::enc_prepare(*e, q->w->buf, q->b->buf, uint32_t(cfg_.experts), q->N * q->K / 32);
++    ++n;
++  }
++  e->commit_and_wait();
++  if (n) logi("LittleBit-NL experts of %d layers prepared in %.0f ms", n, now_ms() - t0);
++}
++
+ // Buffers beside Qwen35's (alloc_state): the 4-stream residual replaces x_, the mix's scratch, the indexer's rows,
+ // the n-gram rows. qwen4_act_bytes (plan) adds up the same.
+ static size_t qwen4_act_bytes(const Qwen35Config& c, const Qwen4ExpConfig& c4, int T, int maxv, bool mtp,
+@@ -1652,9 +1680,9 @@ void Qwen4Exp::enc_attn4(Encoder& e, Seq& s, int li, const Layer& L, const Qwen4
+ // experts: q20::enc_decode); EXL3 experts and other formats take the per-row MoE (the verify path at one row; u must
+ // then be in xrn_).
+ void Qwen4Exp::enc_moe4(Encoder& e, const Layer& L, const Buffer& u) {
+-  if (L.eg.exl3) {
++  if (L.eg.trellis()) {
+     if (u.mtl != xrn_.mtl) fatal("enc_moe4: the input must be xrn_");
+-    enc_moe_exl3_rows(e, L, 1);
++    enc_moe_trellis_rows(e, L, 1);
+     return;
+   }
+   const bool q20 = L.eg.q20;  // check_formats: all three Q2_0 and a 4-bit shared expert
+@@ -1802,6 +1830,7 @@ void Qwen4Exp::enc_attn4_prefill(Encoder& e, Seq& s, int li, const Layer& L, con
+ 
+ void Qwen4Exp::enc_step_layers(Encoder& e, Seq& s, int pos, const PleWait& pw) {
+   const int D = cfg_.hidden;
++  const GroupedPass gp(e, grouped_rows());
+   for (int i = lo_; i < hi_; ++i) {
+     const Layer& L = layers_[size_t(i)];
+     const Qwen4Layer& F = l4_[size_t(i)];
+@@ -2048,7 +2077,7 @@ std::string Qwen4Exp::formats_summary() const {
+     if (q && q.q20)  // (streamed: deferred tensors, no buffers; their size as stored)
+       bytes["Q2_0"] += size_t(q.w->numel()) * dtype_size(q.w->dtype) + size_t(q.s->numel()) * dtype_size(q.s->dtype);
+     else if (q)
+-      bytes[q.exl3 ? q.name() : format_name(q.bits, q.gs)] +=
++      bytes[q.exl3 ? q.name() : q.lbnl ? std::string("LittleBit-NL") : format_name(q.bits, q.gs)] +=
+           q.w->buf.size + (q.dense() ? 0 : q.s->buf.size + q.b->buf.size);
+   };
+   add(embed_);
+@@ -2112,7 +2141,7 @@ std::vector<Qwen4Exp::LayerBytes> Qwen4Exp::layer_bytes(const std::string& dir,
+         t.weights += b;
+         if (is_trunk_expert(name)) t.experts += b;
+         if (name.find("embed_tokens") == std::string::npos && !is_mtp(name))
+-          t.decode += name.find("switch_mlp") != std::string::npos ? b * share : b;
++          t.decode += name.find("switch_mlp") != std::string::npos || is_littlebit_expert(name) ? b * share : b;
+       }
+     }
+     closedir(d);
+@@ -2180,7 +2209,7 @@ MemPlan Qwen4Exp::plan(const std::string& dir, int chunk, const Split* split) {
+       else m.weights += al;
+       if (name.find("lm_head.") != std::string::npos) lm_head += b;
+       if (name.find("embed_tokens") == std::string::npos)
+-        m.decode_bytes += name.find("switch_mlp") != std::string::npos ? size_t(double(b) * share) : b;
++        m.decode_bytes += name.find("switch_mlp") != std::string::npos || is_littlebit_expert(name) ? size_t(double(b) * share) : b;
+     }
+   }
+   (void)table;
+diff --git a/src/model/qwen4_exp.h b/src/model/qwen4_exp.h
+index 6e2d4c2..6c2b9ec 100644
+--- a/src/model/qwen4_exp.h
++++ b/src/model/qwen4_exp.h
+@@ -159,7 +159,7 @@ class Qwen4Exp : public Qwen35 {
+   }
+   void encode_logits_rows(Encoder& e, int T, const Buffer& out) override;
+   // speculative decoding (qwen4_exp_spec.cpp)
+-  int default_spec_depth() const override { return 2; }
++  int default_spec_depth() const override;
+   size_t hidden_row_bytes() const override { return size_t(c4_.hc) * size_t(cfg_.hidden) * 4; }
+   void encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const Buffer& h, int h_row0, int draft_out,
+                   bool h_trunk = true) override;
+@@ -227,9 +227,11 @@ class Qwen4Exp : public Qwen35 {
+   bool exact_rows_ = false;  // encode_verify for a block drafter: enc_rows keeps every row bitwise a step's
+   // the MoE of R rows of xrn_ into yb_ (router on the row kernels, the 512-expert top-k per row, the experts)
+   void enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer);
+-  // the same with EXL3 routed experts (src/model/moe_exl3.h): the shared expert on the row kernels, then the routed
++  // the same with trellis routed experts (EXL3: src/model/moe_exl3.h, LittleBit-NL: src/model/moe_lbnl.h): the shared expert on the row kernels, then the routed
+   // ones
+-  void enc_moe_exl3_rows(Encoder& e, const Layer& L, int R);
++  void prepare_lbnl();
++  bool grouped_rows() const;  // decode / verify passes on a grouped encoder: LittleBit-NL experts (enc_moe_trellis_rows)
++  void enc_moe_trellis_rows(Encoder& e, const Layer& L, int R);
+   // streamed Q2_0 experts (src/model/expert_store.h)
+   q20::Experts q20_fetch(Encoder& e, const Layer& L, const Buffer& ids, uint32_t n, int T,
+                          const std::function<void()>& between) override;
+diff --git a/src/model/qwen4_exp_spec.cpp b/src/model/qwen4_exp_spec.cpp
+index 52f2fb6..10a548d 100644
+--- a/src/model/qwen4_exp_spec.cpp
++++ b/src/model/qwen4_exp_spec.cpp
+@@ -87,7 +87,11 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
+     // --spec 0's (12 of 12 prompts on Qwen4-35B-A3B, Mac mini M6; the plain pair kernel's ~2e-7 changed 1 of 12).
+     // qmvs_multi's simdgroup per row would read each weight block R times (335 vs 168 us a call at 5 rows of the
+     // 35B's 8-bit projections). 2 and 3 rows keep qmvs_multi, bitwise a step's; the MTP verify keeps qmvp_multi.
+-    const bool pairx = sp0 && exact_rows_ && R >= 4 && R <= 8;
++    // The M1 takes the exact pair kernel in its own order of sums, 4 weight rows, at every R but 3 (M1 Max, Flash-Next's 8-bit projections, ms over
++    // a verify's 146 calls, qmvs / qmvp / (2,4) / (2,8)): 2 rows 15.7 / - / 14.9 / 17.3; 3 rows 21.5 / - / 21.4 / 24.7;
++    // 4 rows 27.4 / 37.6 / 23.4 / 27.1; 6 rows 38.9 / - / 33.0 / 35.5; 8 rows 50.8 / - / 42.9 / 48.3.
++    const bool m1 = legacy_gpu();
++    const bool pairx = sp0 && R <= 8 && (R >= 4 ? exact_rows_ || m1 : R == 2 && m1);
+     const bool pair = sp0 && !pairx && (R == 4 || (pair8 && R == 8));
+     const bool qmvp = pair || pairx;
+     // The exact kernel's shape: 2 token rows a simdgroup, 4 weight rows at 4 rows and 8 at 5-8 (more weight rows share
+@@ -95,9 +99,9 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
+     // calls, (token rows, weight rows) (1,8) / (2,8) / (3,8) / (4,8) / (2,4): 4 rows 119.4 / 125.1 / 125.5 / 125.8 /
+     // 116.0; 6 rows 155.1 / 122.0 / 128.8 / 160.8 / 124.1; 8 rows 201.7 / 145.9 / 168.1 / 163.9 / 156.2. Each row's sums
+     // keep their order, so every shape is bitwise the decode kernels' (fn_check).
+-    const int nt = 2, wr = pairx && R > 4 ? 8 : 4;
+-    const std::string xk = "qmvpx_n" + std::to_string(nt) + "_r" + std::to_string(wr);
+-    e.use(pipe4(pairx ? xk : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
++    const int nt = 2, wr = pairx && R > 4 && !m1 ? 8 : 4;
++    e.use(pipe4(pairx ? (m1 ? "qmvpm_n2_r4" : wr == 8 ? "qmvpx_n2_r8" : "qmvpx_n2_r4")
++                : pair ? "qmvp_multi" : sp0 ? "qmvs_multi" : "qmvs_multi_" + f0.fmt()));
+     const uint32_t rpt = uint32_t(2 * wr);  // weight rows a threadgroup
+     struct {
+       uint32_t K, R, nseg, x_ld, N[4], tg_begin[5], bits[4], y_ld[4], add[4];
+@@ -133,8 +137,8 @@ void Qwen4Exp::enc_rows(Encoder& e, const std::vector<RowSeg>& segs, const Buffe
+ // The MoE of R rows (input xrn_, output added to yb_): router and shared-expert gate on the row kernels, the top-k
+ // of the decode step (moe_topk512) per row, then Qwen35's per-row expert kernels.
+ void Qwen4Exp::enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer) {
+-  if (L.eg.exl3) {
+-    enc_moe_exl3_rows(e, L, R);
++  if (L.eg.trellis()) {
++    enc_moe_trellis_rows(e, L, R);
+     return;
+   }
+   const int D = cfg_.hidden, k = cfg_.top_k;
+@@ -230,22 +234,42 @@ void Qwen4Exp::enc_moe4_rows(Encoder& e, const Layer& L, int R, bool mtp_layer)
+   e.dispatch((D + rows * nsg - 1) / (rows * nsg), R, 1, 32 * nsg);
+ }
+ 
+-// The MoE of R <= kMaxVerify rows of xrn_ with EXL3 routed experts, added to yb_: the router, the shared-expert gate
++// The MoE of R <= kMaxVerify rows of xrn_ with EXL3 or LittleBit-NL routed experts, added to yb_: the router, the shared-expert gate
+ // and the shared expert's gate / up on the row kernels, the 512-expert top-k per row, the shared expert's SwiGLU and
+-// down (ys_), then exl3::enc_rows (the routed sum plus wts[r, k] ys_). Scratch: Qwen35's prefill buffers (hg_, hu_,
++// down (ys_), then exl3:: or lbnl::enc_rows (the routed sum plus wts[r, k] ys_). Scratch: Qwen35's prefill buffers (hg_, hu_,
+ // hhalf_, yd_ hold a chunk's T k rows; R k fit).
+-void Qwen4Exp::enc_moe_exl3_rows(Encoder& e, const Layer& L, int R) {
+-  if (cfg_.experts != 512 || cfg_.top_k > 16) fatal("EXL3 experts: the 512-expert top-k of up to 16 is supported");
+-  enc_rows(e, {{&L.router, rlog_}, {&L.shared_gate, slog_}, {&L.sg, sgb_}, {&L.su, sub_}}, xrn_, R);
+-  kp::Topk tp{uint32_t(cfg_.experts), uint32_t(cfg_.top_k), cfg_.norm_topk ? 1u : 0u};
+-  e.use(pipe4(R > 1 && cfg_.norm_topk ? "moe_topk512_rows" : "moe_topk512"));
+-  e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
+-  e.val(4, tp);
+-  e.dispatch(uint32_t(R), 1, 1, 32);
+-  const uint32_t ns = uint32_t(R * cfg_.shared_I);
+-  e.use(pipe4("swiglu_f32"));
+-  e.buf(0, sgb_); e.buf(1, sub_); e.buf(2, sgb_); e.val(3, ns);
+-  e.dispatch((ns + 255) / 256, 1, 1, 256);
++void Qwen4Exp::enc_moe_trellis_rows(Encoder& e, const Layer& L, int R) {
++  const bool e512 = cfg_.experts == 512 && cfg_.top_k <= 16;
++  if (!e512 && L.eg.exl3) fatal("EXL3 experts: the 512-expert top-k of up to 16 is supported");
++  // (256 experts, Qwen4-35B-A3B: the kernels enc_moe4_rows picks for it, the same at any R)
++  const char* sel = e512 ? (R > 1 && cfg_.norm_topk ? "moe_topk512_rows" : "moe_topk512")
++                         : cfg_.experts == 256 && cfg_.top_k <= 8 ? "moe_topk256_rows" : "moe_topk_rows";
++  auto routes = [&] { enc_rows(e, {{&L.router, rlog_}, {&L.shared_gate, slog_}, {&L.sg, sgb_}, {&L.su, sub_}}, xrn_, R); };
++  auto topk = [&] {
++    kp::Topk tp{uint32_t(cfg_.experts), uint32_t(cfg_.top_k), cfg_.norm_topk ? 1u : 0u};
++    e.use(pipe4(sel));
++    e.buf(0, rlog_); e.buf(1, slog_); e.buf(2, ridx_); e.buf(3, rwts_);
++    e.val(4, tp);
++    e.dispatch(uint32_t(R), 1, 1, 32);
++    const uint32_t ns = uint32_t(R * cfg_.shared_I);
++    e.use(pipe4("swiglu_f32"));
++    e.buf(0, sgb_); e.buf(1, sub_); e.buf(2, sgb_); e.val(3, ns);
++    e.dispatch((ns + 255) / 256, 1, 1, 256);
++  };
++  if (L.eg.lbnl) {
++    // on a grouped encoder (enc_step_layers, enc_verify_layers) the router and the shared expert run beside the experts'
++    // first passes: {router, shared gate / up, the input transform}, {top-k, SwiGLU}, {shared down, gate / up}
++    lbnl::enc_rows(e, lbnl_experts(L), lbnl_shape(), R, xrn_, ridx_, rwts_, ys_, hhalf_, hg_, hu_, yd_, yb_, [&](int i) {
++      if (i == 0) return routes();
++      if (e.grouped()) e.group_begin();
++      topk();
++      if (e.grouped()) e.group_end(), e.group_begin();
++      enc_rows(e, {{&L.sd, ys_}}, sgb_, R);
++    });
++    return;
++  }
++  routes();
++  topk();
+   enc_rows(e, {{&L.sd, ys_}}, sgb_, R);
+   exl3::enc_rows(e, exl3_experts(L), exl3_shape(), R, xrn_, ridx_, rwts_, ys_, hg_, hu_, hhalf_, yd_, yb_);
+ }
+@@ -391,8 +415,14 @@ void Qwen4Exp::encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingP
+   exact_rows_ = false;
+ }
+ 
++bool Qwen4Exp::grouped_rows() const {
++  static const bool off = getenv("NI_LBNL_GROUP") && !strcmp(getenv("NI_LBNL_GROUP"), "0");  // the same values either way
++  return !off && layers_[size_t(lo_)].eg.lbnl && !Encoder::profiling();
++}
++
+ void Qwen4Exp::enc_verify_layers(Encoder& e, Seq& s, int pos, int R, const Buffer& rows, uint64_t ticket) {
+   const int D = cfg_.hidden;
++  const GroupedPass gp(e, grouped_rows());
+   for (int i = lo_; i < hi_; ++i) {
+     const Layer& L = layers_[size_t(i)];
+     const Qwen4Layer& F = l4_[size_t(i)];
+@@ -481,6 +511,10 @@ void Qwen4Exp::encode_mtp(Encoder& e, Seq& s, int mpos0, int R, int tok0, const
+   e.dispatch(1, 1, 1, 1024);
+ }
+ 
++// LittleBit-NL experts on an M1: one draft. A verify row costs about half a step there (M1 Max, tok/s at depth 0 / 1 / 2 /
++// 3: 28.4 / 32.6 / 28.5 / 27.8)
++int Qwen4Exp::default_spec_depth() const { return legacy_gpu() && layers_[size_t(lo_)].eg.lbnl ? 1 : 2; }
++
+ // MTP history of prompt rows [pos0, pos0 + R): pairs (pre-mix state of row h_row0 + r of the last prefill chunk,
+ // token pos0 + 1 + r) through the head's attention, which fills its caches (nothing else of the layer is needed)
+ void Qwen4Exp::encode_mtp_prefill(Encoder& e, Seq& s, int pos0, int R, int h_row0) {
+diff --git a/tools/fn_eval.cpp b/tools/fn_eval.cpp
+index 47cb521..3f85731 100644
+--- a/tools/fn_eval.cpp
++++ b/tools/fn_eval.cpp
+@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
+     fatal("unknown mode %s", mode.c_str());
+   }
+   fprintf(stderr, "%s: %d positions in %.0f ms\n", mode.c_str(), n, now_ms() - t0);
++  if (Encoder::profiling()) Encoder::profile_report(mode == "verify" ? (n + rows - 1) / rows : mode == "decode" ? n : 1);  // NI_PROFILE, by pass
+   if (!out.empty()) {
+     std::ofstream f(out, std::ios::binary);
+     f.write(reinterpret_cast<const char*>(logits.data()), std::streamsize(logits.size() * 4));
+diff --git a/tools/lbnl_check.cpp b/tools/lbnl_check.cpp
+new file mode 100644
+index 0000000..a49a357
+--- /dev/null
++++ b/tools/lbnl_check.cpp
+@@ -0,0 +1,233 @@
++// The LittleBit-NL routed-expert kernels (src/kernels/lbnlmoe.metal, src/model/moe_lbnl.h) against the CPU reference in
++// fp64, on a layer of a Snug build's own weights (decode / verify at 1, 2 and 8 rows, prefill on 32- and 64-row tiles),
++// and their GPU times.
++//   lbnl_check PACK [--layer N] [--topk K] [--layers L] [--time]          (needs a GPU; exit status 1 if a check fails)
++#include "loader/safetensors.h"
++#include "metal/gpu.h"
++#include "model/kparams.h"
++#include "model/moe_lbnl.h"
++#include "util/log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <random>
++
++using namespace ni;
++
++namespace {
++
++int g_fail = 0;
++
++struct Bank {
++  std::vector<uint32_t> codes, info;  // as stored (before lbnl_repack)
++  uint32_t in = 0, out = 0;
++  lbnl::Proj p;
++};
++
++struct Model {
++  Bank g, u, d;
++  lbnl::Shape sh;
++  lbnl::Experts x;
++};
++
++Bank bank(const WeightStore& ws, const std::string& n, uint32_t in, uint32_t out, uint32_t E) {
++  Bank b;
++  b.in = in, b.out = out;
++  const Tensor &c = ws.get(n + ".codes"), &o = ws.get(n + ".code_off"), &k = ws.get(n + ".kbits");
++  b.codes.assign(c.buf.as<uint32_t>(), c.buf.as<uint32_t>() + c.numel());
++  for (uint32_t e = 0; e < E; ++e) b.info.push_back(o.buf.as<uint32_t>()[e] | k.buf.as<uint32_t>()[e] << 28);
++  Buffer i = Gpu::get().alloc(E * 4, "info");
++  memcpy(i.ptr(), b.info.data(), E * 4);
++  b.p = lbnl::Proj{c.buf, i, ws.get(n + ".scale").buf, ws.get(n + ".sig_in").buf, ws.get(n + ".sig_out").buf};
++  return b;
++}
++
++std::vector<double> project(const Bank& b, uint32_t e, const std::vector<double>& x) {
++  const _Float16 *si = b.p.sig_in.as<_Float16>(), *so = b.p.sig_out.as<_Float16>();
++  const _Float16* sc = b.p.scale.as<_Float16>() + size_t(e) * b.out;
++  std::vector<double> xt(b.in), y(b.out, 0.0);
++  for (uint32_t i = 0; i < b.in; ++i) xt[i] = x[i] * double(si[i]);
++  lbnl::hadamard(xt, false);
++  const uint32_t k = b.info[e] >> 28, nch = b.in / 32;
++  const uint32_t* c = b.codes.data() + (b.info[e] & 0x0fffffffu);
++  float w[128];
++  for (uint32_t r = 0; r < b.out; r += 4)
++    for (uint32_t ch = 0; ch < nch; ++ch) {
++      lbnl::decode_tile(c + (size_t(r) * nch + ch) * k, size_t(nch) * k, k, w);
++      for (uint32_t j = 0; j < 4; ++j)
++        for (uint32_t i = 0; i < 32; ++i) y[r + j] += double(w[j * 32 + i]) * xt[ch * 32 + i];
++    }
++  for (uint32_t i = 0; i < b.out; ++i) y[i] *= double(sc[i]);
++  lbnl::hadamard(y, true);
++  for (uint32_t i = 0; i < b.out; ++i) y[i] *= double(so[i]);
++  return y;
++}
++
++std::vector<double> expert(const Model& m, uint32_t e, const std::vector<double>& x) {
++  std::vector<double> g = project(m.g, e, x), u = project(m.u, e, x);
++  for (size_t i = 0; i < g.size(); ++i) g[i] = g[i] / (1.0 + std::exp(-g[i])) * u[i];
++  return project(m.d, e, g);
++}
++
++void report(const std::string& tag, const float* got, const std::vector<double>& ref, double tol) {
++  double num = 0, den = 0;
++  for (size_t i = 0; i < ref.size(); ++i) {
++    const double d = double(got[i]) - ref[i];
++    num += std::isfinite(got[i]) ? d * d : INFINITY;
++    den += ref[i] * ref[i];
++  }
++  const double r = std::sqrt(num / std::max(den, 1e-300));
++  const bool ok = r <= tol;
++  g_fail += !ok;
++  printf("%-40s relative error %.2e  %s\n", tag.c_str(), r, ok ? "ok" : "FAILED");
++}
++
++Buffer floats(size_t n, const char* l) {
++  Buffer b = Gpu::get().alloc(n * 4, l);
++  memset(b.ptr(), 0, b.size);
++  return b;
++}
++
++struct Case {  // T rows of random inputs and routing
++  int T;
++  std::vector<std::vector<double>> x;
++  Buffer xf, xh, idx, wts, ys, y;
++  Case(const Model& m, int T, std::mt19937& rng, bool same) : T(T) {
++    const uint32_t D = m.sh.D, k = m.sh.k;
++    xf = floats(size_t(T) * D, "x"), xh = floats(size_t(T) * D, "xh"), idx = floats(size_t(T) * k, "idx");
++    wts = floats(size_t(T) * (k + 1), "wts"), ys = floats(size_t(T) * D, "ys"), y = floats(size_t(T) * D, "y");
++    std::normal_distribution<float> nd(0.0f, 0.3f);
++    std::uniform_real_distribution<float> ud(0.02f, 0.2f);
++    for (int t = 0; t < T; ++t) {
++      x.emplace_back(D);
++      for (uint32_t i = 0; i < D; ++i) {
++        const _Float16 v = _Float16(nd(rng));
++        xf.as<float>()[size_t(t) * D + i] = float(v), xh.as<_Float16>()[size_t(t) * D + i] = v;
++        x.back()[i] = double(v);
++        ys.as<float>()[size_t(t) * D + i] = nd(rng), y.as<float>()[size_t(t) * D + i] = nd(rng);
++      }
++      std::vector<uint32_t> ids;
++      while (ids.size() < k) {
++        const uint32_t e = same && t && ids.size() < k / 2 ? idx.as<uint32_t>()[ids.size()] : rng() % m.sh.E;
++        if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e);
++        else if (same && t && ids.size() < k / 2) ids.push_back((e + 1 + uint32_t(ids.size())) % m.sh.E);
++      }
++      for (uint32_t j = 0; j < k; ++j) idx.as<uint32_t>()[size_t(t) * k + j] = ids[j];
++      for (uint32_t j = 0; j <= k; ++j) wts.as<float>()[size_t(t) * (k + 1) + j] = ud(rng);
++    }
++  }
++  std::vector<double> ref(const Model& m, int rows) const {
++    const uint32_t D = m.sh.D, k = m.sh.k;
++    std::vector<double> r(size_t(rows) * D);
++    for (int t = 0; t < rows; ++t) {
++      const float* w = wts.as<float>() + size_t(t) * (k + 1);
++      for (uint32_t i = 0; i < D; ++i)
++        r[size_t(t) * D + i] = double(y.as<float>()[size_t(t) * D + i]) + double(w[k]) * double(ys.as<float>()[size_t(t) * D + i]);
++      for (uint32_t j = 0; j < k; ++j) {
++        const std::vector<double> o = expert(m, idx.as<uint32_t>()[size_t(t) * k + j], x[size_t(t)]);
++        for (uint32_t i = 0; i < D; ++i) r[size_t(t) * D + i] += double(w[j]) * o[i];
++      }
++    }
++    return r;
++  }
++};
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  std::string dir;
++  int layer = 20, topk = 10, nl = 48;
++  bool timing = false;
++  for (int i = 1; i < argc; ++i) {
++    if (!strcmp(argv[i], "--layer") && i + 1 < argc) layer = atoi(argv[++i]);
++    else if (!strcmp(argv[i], "--topk") && i + 1 < argc) topk = atoi(argv[++i]);
++    else if (!strcmp(argv[i], "--layers") && i + 1 < argc) nl = atoi(argv[++i]);
++    else if (!strcmp(argv[i], "--time")) timing = true;
++    else dir = argv[i];
++  }
++  if (dir.empty()) fatal("usage: lbnl_check PACK [--layer N] [--topk K] [--layers L] [--time]");
++  WeightStore ws;
++  const std::string p = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
++  char f[64];
++  snprintf(f, sizeof f, "layer_%03d.safetensors", layer);
++  ws.open_dir(dir, [&](const std::string& n) { return n.rfind(p, 0) == 0; }, [&](const std::string& n) { return n == f; });
++  Model m;
++  // the layer's own sizes; the last expert of the files is the shared one
++  const uint32_t D0 = uint32_t(ws.get(p + "gate.sig_in").numel()), I0 = uint32_t(ws.get(p + "down.sig_in").numel());
++  const uint32_t E0 = uint32_t(ws.get(p + "gate.kbits").numel()) - 1, chunks = D0 * I0 / 32;
++  m.sh = lbnl::Shape{D0, I0, uint32_t(topk), E0};
++  printf("layer %d: hidden %u, width %u, %u experts, top-%d\n", layer, D0, I0, E0, topk);
++  m.g = bank(ws, p + "gate", D0, I0, E0), m.u = bank(ws, p + "up", D0, I0, E0), m.d = bank(ws, p + "down", I0, D0, E0);
++  m.x = lbnl::Experts{m.g.p, m.u.p, m.d.p};
++  std::string why;
++  if (!lbnl::shapes_ok(m.sh, m.x, &why)) fatal("%s", why.c_str());
++  Gpu& g = Gpu::get();
++  {
++    auto e = g.begin();
++    for (const lbnl::Proj* q : {&m.x.g, &m.x.u, &m.x.d}) lbnl::enc_prepare(*e, q->codes, q->info, E0, chunks);
++    e->commit_and_wait();
++    printf("repack of layer %d: %.1f ms on the GPU\n", layer, e->gpu_ms());
++  }
++  std::mt19937 rng(5);
++  const uint32_t D = m.sh.D, I = m.sh.I, k = m.sh.k;
++  for (int R : {1, 2, 3, 4, 8}) {
++    Case c(m, R, rng, true);
++    const std::vector<double> ref = c.ref(m, R);
++    Buffer xr = floats(size_t(R) * D, "xr"), hg = floats(size_t(R) * k * I, "hg"), hu = floats(size_t(R) * k * I, "hu"),
++           yd = floats(size_t(R) * k * D, "yd");
++    auto enc = [&](Encoder& e) {
++      lbnl::enc_rows(e, m.x, m.sh, R, c.xf, c.idx, c.wts, c.ys, xr, hg, hu, yd, c.y);
++    };
++    auto e = g.begin();
++    enc(*e);
++    e->commit_and_wait();
++    report("decode / verify, " + std::to_string(R) + " rows", c.y.as<float>(), ref, 3e-6);
++    if (Encoder::profiling()) Encoder::profile_report(1);  // NI_PROFILE=1: by kernel
++    if (timing) {
++      double best = 1e9;
++      for (int it = 0; it < 8; ++it) {
++        auto t = g.begin();
++        for (int n = 0; n < nl; ++n) enc(*t);
++        t->commit_and_wait();
++        best = std::min(best, t->gpu_ms());
++      }
++      printf("  %.1f us a layer, %.2f ms for %d\n", best / nl * 1e3, best, nl);
++    }
++  }
++  for (int bm : {32, 64})
++    for (int T : {40, 2048}) {
++      Case c(m, T, rng, false);
++      const int rows = std::min(T, 24);
++      const std::vector<double> ref = c.ref(m, rows);
++      const uint32_t P = uint32_t(T) * k, max_tiles = (P + uint32_t(bm) - 1) / uint32_t(bm) + m.sh.E;
++      Buffer tiles = floats(size_t(max_tiles) * 3, "tiles"), nt = floats(4, "ntiles"), xrows = floats(P, "xrows"),
++             yrows = floats(P, "yrows"), xr = floats(size_t(T) * D, "xr"), hg = floats(size_t(P) * I, "hg"),
++             hu = floats(size_t(P) * I, "hu"), md = floats(size_t(P) * I, "md"), yd = floats(size_t(P) * D, "yd");
++      auto run = [&](Encoder& e) {
++        kp::Bucket2 bp{P, k, m.sh.E, uint32_t(bm), 0u};
++        e.use(g.pipeline("moe_bucket3"));
++        e.buf(0, c.idx); e.buf(1, yrows); e.buf(2, xrows); e.buf(3, tiles); e.buf(4, nt);
++        e.val(5, bp);
++        e.dispatch(1, 1, 1, 1024);
++        lbnl::enc_prefill(e, m.x, m.sh, uint32_t(T), bm, max_tiles, c.xh, tiles, nt, xrows, yrows, xr, hg, hu, md, yd);
++        lbnl::enc_finish(e, m.x, m.sh, uint32_t(T), yd, c.wts, c.ys, c.y);
++      };
++      auto e = g.begin();
++      run(*e);
++      e->commit_and_wait();
++      report("prefill, " + std::to_string(T) + " rows, tiles of " + std::to_string(bm), c.y.as<float>(), ref, 2e-3);
++      if (timing && T > 100) {
++        double best = 1e9;
++        for (int it = 0; it < 6; ++it) {
++          auto t = g.begin();
++          for (int n = 0; n < 4; ++n) run(*t);
++          t->commit_and_wait();
++          best = std::min(best, t->gpu_ms());
++        }
++        printf("  %.2f ms a layer, %.0f ms for %d (%.0f tok/s)\n", best / 4, best / 4 * nl, nl, T / (best / 4 * nl) * 1e3);
++      }
++    }
++  printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
++  return g_fail ? 1 : 0;
++}
+diff --git a/tools/lbnl_synth.py b/tools/lbnl_synth.py
+new file mode 100644
+index 0000000..5351be7
+--- /dev/null
++++ b/tools/lbnl_synth.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""One layer of routed experts in Snug's LittleBit-NL layout with random codes, for tools/lbnl_check.cpp on a shape no pack
++exists for yet (any stream of symbols is a valid trellis, so exactness and times are those of a real layer).
++
++  lbnl_synth.py OUT --hidden 2048 --width 512 --experts 256 [--bits 2,3,4,5] [--layer 20]
++"""
++import argparse
++import os
++
++import numpy as np
++from safetensors.numpy import save_file
++
++a = argparse.ArgumentParser(description=__doc__)
++a.add_argument("out")
++a.add_argument("--hidden", type=int, required=True)
++a.add_argument("--width", type=int, required=True)
++a.add_argument("--experts", type=int, required=True)
++a.add_argument("--bits", default="2,3,4,5", help="each expert takes one of these rates at random (2,2,2,3: 2.25 on average)")
++a.add_argument("--layer", type=int, default=20)
++a = a.parse_args()
++rng = np.random.default_rng(0)
++ks = np.array([int(k) for k in a.bits.split(",")], np.uint32)
++E, t = a.experts + 1, {}                # the shared expert last, as Snug stores it
++signs = {n: rng.choice(np.array([-1, 1], np.float16), n) for n in (a.hidden, a.width)}
++for proj, m, n in (("gate", a.width, a.hidden), ("up", a.width, a.hidden), ("down", a.hidden, a.width)):
++    k = rng.choice(ks, E).astype(np.uint32)
++    words = k.astype(np.int64) * (m * n // 32)
++    p = f"model.language_model.layers.{a.layer}.mlp.experts.{proj}."
++    t[p + "codes"] = rng.integers(0, 2**32, int(words.sum()), dtype=np.uint32)
++    t[p + "code_off"] = np.concatenate([[0], np.cumsum(words)[:-1]]).astype(np.uint32)
++    t[p + "kbits"] = k
++    t[p + "scale"] = rng.uniform(0.01, 0.03, (E, m)).astype(np.float16)
++    t[p + "sig_in"], t[p + "sig_out"] = signs[n].copy(), rng.choice(np.array([-1, 1], np.float16), m)
++os.makedirs(a.out, exist_ok=True)
++save_file(t, os.path.join(a.out, f"layer_{a.layer:03d}.safetensors"))
++print(f"{a.out}: {sum(v.nbytes for v in t.values()) / 1e9:.2f} GB")
+diff --git a/tools/littlebit_pack.py b/tools/littlebit_pack.py
+new file mode 100644
+index 0000000..66736ea
+--- /dev/null
++++ b/tools/littlebit_pack.py
+@@ -0,0 +1,167 @@
++#!/usr/bin/env python3
++"""A Kapitsa model folder for a Snug (LittleBit-NL) build of Qwen3.8-Flash-Next or Qwen4-35B-A3B (the same layout, smaller).
++
++The routed experts stay in Snug's trellis files, which are hard-linked (no copy; a symlink across volumes) and read by
++Kapitsa as they are (src/model/moe_lbnl.h). Everything else Kapitsa reads in MLX's affine format, so it is written once
++from the original checkpoint into `rest.safetensors` (trunk) and `mtp.safetensors` (the MTP head). Snug keeps those
++tensors as the original's values too (its norms with the 1 added), only its mixers are trellis-coded; here they are affine
++at the bits of --recipe. The n-gram table is linked and read as it is: Snug's 6-bit one (ngram_q6.npy), or the MLX affine
++one that stood in for the original's when the checkpoint folder has ngram_table.safetensors.
++
++  python3 tools/littlebit_pack.py --snug <run>/model --out <folder> [--source <original HF folder>] [--recipe 8]
++
++Needs numpy and the original checkpoint (littlebit_nl.json names it); no network, no GPU. Snug's files are not changed.
++"""
++import argparse
++import json
++import os
++import shutil
++import struct
++import sys
++import time
++from concurrent.futures import ThreadPoolExecutor
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import qwen4_exp_pack as qp  # noqa: E402
++
++
++def link(src, dst):
++    if os.path.lexists(dst):
++        os.remove(dst)
++    src = os.path.realpath(src)
++    try:
++        os.link(src, dst)
++        return "linked"
++    except OSError:
++        os.symlink(src, dst)
++        return "symlinked"
++
++
++def check_snug(meta, cfg):
++    t = meta.get("trellis", {})
++    want = {"L": 16, "code": "3inst", "chunk": 32, "tile_rows": 4}
++    for k, v in want.items():
++        if t.get(k) != v:
++            raise SystemExit(f"this build's trellis has {k} = {t.get(k)}; Kapitsa's kernels decode {v}")
++    if meta.get("format") != "littlebit-nl" or cfg.get("model_type") not in ("qwen4_exp", "qwen4_moe"):
++        raise SystemExit("not a LittleBit-NL build of Qwen3.8-Flash-Next or Qwen4-35B-A3B")
++    if meta.get("files", {}).get("ssd"):
++        raise SystemExit("this build keeps experts on the SSD; only all-in-memory builds are read")
++
++
++TABLE = "ngram_table.safetensors"  # an MLX affine n-gram table beside the original (snug.arch.NgramTableAffine)
++
++
++def table_quant(path, dim):
++    """{module: quantization} of an affine table's shards, as config.json lists them."""
++    with open(path, "rb") as f:
++        hdr = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
++    q = {}
++    for k, v in hdr.items():
++        if k.endswith(".weight"):
++            base = k[: -len(".weight")]
++            words, groups = v["shape"][1], hdr[base + ".scales"]["shape"][1]
++            q[base] = {"bits": words * 32 // dim, "group_size": dim // groups, "mode": "affine"}
++    return q
++
++
++def write_pack(path, jobs, src, recipe, workers):
++    """jobs: [(HF name, MLX name, transform)]; returns {module: quantization}."""
++    specs, plan, quant = [], [], {}
++    for hf, name, how in jobs:
++        _, _, _, dt, shape = src.index[hf]
++        shape = qp.mlx_shape(shape, how)
++        q = recipe.q(qp.role_of(name)) if dt == "BF16" else None
++        if q and shape[-1] % q["group_size"]:
++            q = None
++        if q:
++            base = name[: -len(".weight")]
++            b, g = q["bits"], q["group_size"]
++            specs += [(name, "U32", shape[:-1] + [shape[-1] * b // 32]), (base + ".scales", "BF16", shape[:-1] + [shape[-1] // g]),
++                      (base + ".biases", "BF16", shape[:-1] + [shape[-1] // g])]
++            quant[base] = {"bits": b, "group_size": g}
++        else:
++            specs.append((name, dt, shape))
++        plan.append((hf, name, how, q))
++    if os.path.exists(path):
++        os.remove(path)
++    w = qp.SafetensorsWriter(path, specs, metadata={"format": "mlx"})
++
++    def one(p):
++        hf, name, how, q = p
++        x = qp.transform(np.array(src.array(hf)), how)
++        if q:
++            base = name[: -len(".weight")]
++            a, s, b = qp.quantize(x, q["bits"], q["group_size"])
++            w.write(name, a), w.write(base + ".scales", s), w.write(base + ".biases", b)
++        else:
++            w.write(name, x)
++    with ThreadPoolExecutor(workers) as ex:
++        list(ex.map(one, plan))
++    return quant, w.size
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--snug", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--source")
++    ap.add_argument("--recipe", default="8,hc=6,shared=6,embed=6,mtp_experts=3", help="qwen4_exp_pack.Recipe's spec")
++    ap.add_argument("--workers", type=int, default=4)
++    a = ap.parse_args()
++    snug, out = os.path.expanduser(a.snug), os.path.expanduser(a.out)
++    meta = json.load(open(os.path.join(snug, "littlebit_nl.json")))
++    source = os.path.expanduser(a.source or meta.get("external_source") or meta.get("source_model") or "")
++    if not os.path.exists(os.path.join(source, "config.json")):
++        raise SystemExit(f"the original checkpoint is needed for the weights outside the experts: {source or 'give --source'}")
++    cfg = json.load(open(os.path.join(source, "config.json")))
++    check_snug(meta, cfg)
++    table = os.path.join(source, TABLE)
++    if not os.path.exists(table) and not os.path.exists(os.path.join(snug, "ngram_q6.npy")):
++        raise SystemExit("no ngram_q6.npy in the build: run `snug ngram-q6` on it first")
++    if os.path.realpath(out) in (os.path.realpath(snug), os.path.realpath(source)):
++        raise SystemExit("--out must be a folder of its own")
++    os.makedirs(out, exist_ok=True)
++    src, recipe, t0 = qp.Local(source), qp.Recipe(a.recipe), time.time()
++    trunk, mtp = [], []
++    for hf in sorted(src.index):
++        if hf.startswith("model.visual.") or ".ngram_embedding." in hf:
++            continue
++        if ".mlp.experts." in hf and not hf.startswith("mtp."):
++            continue
++        shape = src.index[hf][4]
++        for name, how in qp.mlx_names(hf, shape):
++            (mtp if hf.startswith("mtp.") else trunk).append((hf, name, how))
++    quant, n1 = write_pack(os.path.join(out, "rest.safetensors"), trunk, src, recipe, a.workers)
++    qp.log(f"rest.safetensors: {n1 / 1e9:.2f} GB, {time.time() - t0:.0f} s")
++    q2, n2 = write_pack(os.path.join(out, "mtp.safetensors"), mtp, src, recipe, a.workers)
++    quant.update(q2)
++    qp.log(f"mtp.safetensors: {n2 / 1e9:.2f} GB, {time.time() - t0:.0f} s")
++    how = {link(os.path.join(snug, f), os.path.join(out, f)) for f in meta["files"]["ram"] if f.startswith("layer_")}
++    if os.path.exists(table):
++        t = cfg["text_config"]
++        dim = (t.get("ple_embed_dim") or t["hidden_size"]) // ((t["ngram_size"] - 1) * t["heads_per_ngram"])
++        quant.update(table_quant(table, dim))
++        how.add(link(table, os.path.join(out, "ple.safetensors")))
++    else:
++        how.add(link(os.path.join(snug, "ngram_q6.npy"), os.path.join(out, "ngram_q6.npy")))
++    qp.log(f"experts and n-gram table: {' / '.join(sorted(how))}")
++    for f in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja",
++              "generation_config.json", "ngram_q6.json"):
++        if os.path.exists(os.path.join(snug, f)):
++            shutil.copy(os.path.join(snug, f), os.path.join(out, f))
++    d = recipe.default
++    top = {"group_size": d["group_size"], "bits": d["bits"], "mode": "affine"}
++    top.update({k: v for k, v in quant.items() if v != {"bits": d["bits"], "group_size": d["group_size"]}})
++    cfg["quantization"] = cfg["quantization_config"] = top
++    cfg["language_model_only"] = True  # (the vision tower is left out)
++    cfg["expert_quant"] = {"format": "littlebit-nl", "code": "3inst", "L": 16, "chunk": 32, "tile_rows": 4,
++                           "avg_bits": meta.get("avg_bits_experts")}
++    json.dump(cfg, open(os.path.join(out, "config.json"), "w"), indent=2)
++    qp.log(f"done: {out}")
++
++
++if __name__ == "__main__":
++    main()

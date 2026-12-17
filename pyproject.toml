@@ -1,0 +1,36 @@
+[project]
+name = "snug"
+version = "0.1.0"
+description = "Snug: near-lossless, sub-4-bit LLM compression and inference (macOS, Linux, Windows)"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "torch>=2.6",
+  "transformers>=4.51",
+  "safetensors>=0.4",
+  "huggingface_hub>=0.30",
+  "datasets>=3.0",
+  "numpy>=2.0",
+  "mlx>=0.25; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "psutil>=6.0",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "sse-starlette>=2.1",
+  "pytest>=8.0",
+  "mlx-lm>=0.32; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+# `snug agent` with Claude (default provider). Other providers (OpenAI-compatible / local servers) need nothing extra.
+agent = ["anthropic>=0.80"]
+# fused GPU kernels written by `snug agent build --target fused` on NVIDIA / AMD (Linux, Windows via triton-windows)
+gpu = ["triton>=3.0; sys_platform == 'linux'", "triton-windows>=3.0; sys_platform == 'win32'"]
+
+[project.scripts]
+snug = "snug.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["snug"]

@@ -1,0 +1,36 @@
+{
+  "about": "What kapitsa-littlebit.patch runs today. `snug kapitsa` reads this. Add an entry only after the checks in README.md pass.",
+  "models": [
+    {
+      "model_types": [
+        "qwen4_exp",
+        "qwen4_exp_text"
+      ],
+      "kind": "expert",
+      "hidden": 2560,
+      "width": 640,
+      "max_experts": 512,
+      "max_top_k": 16,
+      "coded_mixers": "affine",
+      "checked_on": [
+        "m1-max"
+      ]
+    },
+    {
+      "model_types": [
+        "qwen4_moe",
+        "qwen4_moe_text"
+      ],
+      "kind": "expert",
+      "hidden": 2048,
+      "width": 512,
+      "max_experts": 256,
+      "max_top_k": 8,
+      "coded_mixers": "affine",
+      "checked_on": [
+        "m1-max"
+      ],
+      "note": "checked on stand-ins with the real sizes (random weights); no compressed Qwen4-35B-A3B has been scored yet"
+    }
+  ]
+}

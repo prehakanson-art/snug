@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+models/
+runs/
+# calibration/eval corpora are large; keep them out of git
+data/*.txt
+data/*.json
+data/hf/
+*.part
+*.patch.previous
+.env
+*.safetensors
